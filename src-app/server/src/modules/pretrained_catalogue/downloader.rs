@@ -169,19 +169,48 @@ impl DownloadManager {
             .cloned()
     }
 
+    /// Test-only (W73): insert a live, never-finishing slot for `id`, so the
+    /// live-task branch of `status()` can be driven deterministically — no
+    /// transfer, no timers, no race.
+    #[cfg(test)]
+    fn insert_live_slot_for_test(&self, id: &str) {
+        let slot = Arc::new(DownloadSlot::new());
+        let handle = tokio::spawn(std::future::pending::<()>());
+        *slot.task.lock().expect("the download slot task lock") = Some(handle);
+        self.slots
+            .lock()
+            .expect("the download slots lock")
+            .insert(id.to_string(), slot);
+    }
+
     /// The entry's current status — derived, never guessed: a live task wins
     /// (bytes polled from the staged file); then the content-addressed cache;
     /// then a verified bundled file; then a persisted failure; then
-    /// not_downloaded. (A persisted `downloading` is a crash leftover's
-    /// honest not_downloaded; a persisted `ready` whose cache file is gone
-    /// is not_downloaded — method_env's rule.)
+    /// not_downloaded. While a slot is live, a missing staged file whose
+    /// cache file has arrived is the end of a download: full size, still
+    /// `downloading` until the task's terminal state is persisted. (A
+    /// persisted `downloading` is a crash leftover's honest not_downloaded; a
+    /// persisted `ready` whose cache file is gone is not_downloaded —
+    /// method_env's rule.)
     pub fn status(&self, entry: &PretrainedModel) -> PretrainedDownloadStatus {
         let root = self.seams.data_root();
         if let Some(slot) = self.slot_for(&entry.id) {
             if slot.live() {
-                let bytes = std::fs::metadata(staged_path(&root, &entry.id, &entry.version))
-                    .map(|m| m.len())
-                    .unwrap_or(0);
+                let staged = staged_path(&root, &entry.id, &entry.version);
+                let bytes = match std::fs::metadata(&staged) {
+                    Ok(m) => m.len(),
+                    // No staged file but the verified cache file is already
+                    // there: the task sits between the cache rename and its
+                    // end — report the full size, never a 0-byte dip. (The
+                    // start, before any byte exists, stays 0.)
+                    Err(_) => {
+                        if cache_path(&root, &entry.asset.sha256).is_file() {
+                            entry.asset.size_bytes
+                        } else {
+                            0
+                        }
+                    }
+                };
                 return self.downloading_status(entry, bytes);
             }
         }
@@ -1454,5 +1483,99 @@ mod tests {
             }
         }
         server.stop().await;
+    }
+
+    /// W73 (the end-of-download window, TEST-PC-05's polled monotonicity):
+    /// while a slot is live and the staged file is gone BECAUSE the verified
+    /// bytes already moved into the cache, `status()` reports `downloading`
+    /// at the FULL size — never a 0-byte dip just before `ready` (the task
+    /// is between the cache rename and its terminal persist; the state stays
+    /// `downloading`, no early `ready`). The state is built directly — a live
+    /// slot + the cache file — so no timing can make the window pass unseen.
+    #[tokio::test]
+    async fn live_slot_with_cache_reports_full_size() {
+        let root = scratch_root("w73-end-window");
+        let body = patterned(4096);
+        let sha = sha_of(&body);
+        let manager = manager_at(&root);
+        let entry = sample_entry(
+            "fx-rule-001",
+            "http://127.0.0.1:1/assets/fx-rule-001@1.0.0.txr",
+            &sha,
+            body.len() as u64,
+            false,
+        );
+        manager.insert_live_slot_for_test(&entry.id);
+        // The transfer finished: the verified file is in the cache, the
+        // staged file is gone (scratch_root guarantees a clean slate).
+        std::fs::create_dir_all(cache_dir(&root)).expect("cache dir");
+        std::fs::write(cache_path(&root, &sha), &body).expect("cache file");
+        assert!(
+            !staged_path(&root, &entry.id, &entry.version).exists(),
+            "the staged file is gone"
+        );
+
+        let st = manager.status(&entry);
+        assert_eq!(st.state, PretrainedDownloadState::Downloading);
+        assert_eq!(st.bytes_downloaded, body.len() as u64);
+        assert_eq!(st.bytes_total, Some(body.len() as u64));
+        assert!(
+            !st.cached && st.digest.is_none(),
+            "still downloading, no early ready"
+        );
+    }
+
+    /// W73: the start of a download — a live slot with no staged file and no
+    /// cache file yet — still reports `downloading` with 0 bytes (unchanged).
+    #[tokio::test]
+    async fn live_slot_without_staged_or_cache_is_zero() {
+        let root = scratch_root("w73-start");
+        let body = patterned(4096);
+        let sha = sha_of(&body);
+        let manager = manager_at(&root);
+        let entry = sample_entry(
+            "fx-rule-001",
+            "http://127.0.0.1:1/assets/fx-rule-001@1.0.0.txr",
+            &sha,
+            body.len() as u64,
+            false,
+        );
+        manager.insert_live_slot_for_test(&entry.id);
+        assert!(
+            !staged_path(&root, &entry.id, &entry.version).exists(),
+            "no staged file at the start"
+        );
+        assert!(!cache_path(&root, &sha).exists(), "no cache file yet");
+
+        let st = manager.status(&entry);
+        assert_eq!(st.state, PretrainedDownloadState::Downloading);
+        assert_eq!(st.bytes_downloaded, 0);
+        assert_eq!(st.bytes_total, Some(body.len() as u64));
+    }
+
+    /// W73: a live slot with a staged file of N bytes reports `downloading`
+    /// with N — the poll reads the staged file's length (unchanged).
+    #[tokio::test]
+    async fn live_slot_with_staged_reports_its_length() {
+        let root = scratch_root("w73-midway");
+        let body = patterned(8192);
+        let sha = sha_of(&body);
+        let manager = manager_at(&root);
+        let entry = sample_entry(
+            "fx-rule-001",
+            "http://127.0.0.1:1/assets/fx-rule-001@1.0.0.txr",
+            &sha,
+            (body.len() * 2) as u64,
+            false,
+        );
+        manager.insert_live_slot_for_test(&entry.id);
+        std::fs::create_dir_all(staging_dir(&root)).expect("staging dir");
+        std::fs::write(staged_path(&root, &entry.id, &entry.version), &body)
+            .expect("staged file");
+
+        let st = manager.status(&entry);
+        assert_eq!(st.state, PretrainedDownloadState::Downloading);
+        assert_eq!(st.bytes_downloaded, body.len() as u64);
+        assert_eq!(st.bytes_total, Some((body.len() * 2) as u64));
     }
 }
