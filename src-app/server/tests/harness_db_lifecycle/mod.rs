@@ -285,8 +285,7 @@ async fn the_sweep_collects_an_idle_orphan() {
     // deliberately conservative there and collects nothing — the collect
     // control cannot pass, and the two sparing controls above stay the only
     // things it proves on Windows.
-    #[cfg(windows)]
-    {
+    if cfg!(windows) {
         crate::common::skip_reason(module_path!(), 
             "the harness's liveness signal is flock(2), which Windows lacks; \
              on Windows the startup sweep is deliberately conservative (it collects \

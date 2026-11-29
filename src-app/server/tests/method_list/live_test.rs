@@ -101,8 +101,7 @@ async fn live_list_from_loopback_registry_verified_and_served() {
     // spawns the tool it RESOLVED (`oras.exe` on Windows — CreateProcess runs
     // no shell script): the update check can only be exercised on a
     // shell-capable host.
-    #[cfg(windows)]
-    {
+    if cfg!(windows) {
         crate::common::skip_reason(module_path!(), 
             "the stand-in registry tool (bin/oras) is a POSIX shell script; \
              on Windows the app spawns `oras.exe` and no shell script can stand in, \
@@ -262,8 +261,7 @@ async fn run_started_then_list_swapped_finishes_on_old_images() {
     // The same stand-in-registry limitation as
     // `live_list_from_loopback_registry_verified_and_served` (the `bin/oras`
     // shell stub cannot be spawned as `oras.exe`).
-    #[cfg(windows)]
-    {
+    if cfg!(windows) {
         crate::common::skip_reason(module_path!(), 
             "the stand-in registry tool (bin/oras) is a POSIX shell script; \
              on Windows the app spawns `oras.exe` and no shell script can stand in, \

@@ -14,7 +14,11 @@ use std::path::{Path, PathBuf};
 
 use txresbench_core::AppError;
 
-use super::version::{ROOTFS_SCHEMA_MARKER, ROOTFS_SCHEMA_VERSION};
+// ROOTFS_SCHEMA_MARKER is read only by the Linux backend (`verify_schema`);
+// ROOTFS_SCHEMA_VERSION is used by the target-independent `check_schema`.
+#[cfg(target_os = "linux")]
+use super::version::ROOTFS_SCHEMA_MARKER;
+use super::version::ROOTFS_SCHEMA_VERSION;
 
 /// Compare the mounted rootfs's schema marker content against the embedded
 /// `ROOTFS_SCHEMA_VERSION`. Pure + testable (TEST-3): equal → Ok; anything else
@@ -32,6 +36,8 @@ pub fn check_schema(marker_content: &str) -> Result<(), String> {
     }
 }
 
+// Both error constructors have their only users inside the Linux backend.
+#[cfg(target_os = "linux")]
 fn schema_error(detail: String) -> AppError {
     AppError::new(
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -40,6 +46,7 @@ fn schema_error(detail: String) -> AppError {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn mount_err(detail: impl Into<String>) -> AppError {
     AppError::new(
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,

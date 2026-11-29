@@ -465,11 +465,17 @@ pub(crate) fn read_pulled(dir: &Path) -> Result<Fetched, FetchError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Everything below the imports is exercised only by the `#[cfg(unix)]`
+    // tests (the stand-in registry tool is a POSIX shell script, which the
+    // spawn path cannot run on Windows), so the imports follow the same cfg.
+    #[cfg(unix)]
     use crate::modules::rootfs;
+    #[cfg(unix)]
     use std::time::Instant;
 
     /// A scratch app data root under `TXR_TEST_SCRATCH` or the build area (never the system
     /// temp folder), scoped to this thread.
+    #[cfg(unix)]
     fn data_root(tag: &str) -> (PathBuf, rootfs::DataRootGuard) {
         let root = crate::modules::method_list::test_scratch::dir("method-list-fetch", tag);
         std::fs::create_dir_all(root.join("bin")).unwrap();
@@ -478,6 +484,7 @@ mod tests {
     }
 
     /// An executable stub `<data>/bin/oras` (tool_bin finds `<app_data>/bin` before PATH).
+    #[cfg(unix)]
     fn stub_oras(root: &Path, script: &str) {
         let path = root.join("bin").join("oras");
         std::fs::write(&path, script).unwrap();
@@ -491,6 +498,7 @@ mod tests {
     const DIGEST: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
     /// A list artifact's manifest: `(title, size, unpack)` per layer.
+    #[cfg(unix)]
     fn manifest(layers: &[(&str, u64, bool)]) -> String {
         let layers: Vec<serde_json::Value> = layers
             .iter()
@@ -514,6 +522,7 @@ mod tests {
         .to_string()
     }
 
+    #[cfg(unix)]
     fn good_manifest() -> String {
         manifest(&[(LIST_FILE, 4, false), (SIGNATURE_FILE, 3, false)])
     }
@@ -521,6 +530,7 @@ mod tests {
     /// A stub that resolves to [`DIGEST`], answers `manifest fetch` with `<root>/manifest.json`
     /// and pulls by writing `files` (shell lines run with `$out` = the -o folder), recording
     /// every call's arguments and environment.
+    #[cfg(unix)]
     fn script(root: &Path, files: &str) -> String {
         if !root.join("manifest.json").exists() {
             std::fs::write(root.join("manifest.json"), good_manifest()).unwrap();
@@ -544,14 +554,17 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn two_files() -> &'static str {
         "  printf 'list' > \"$out/method-list.json\"\n  printf 'sig' > \"$out/method-list.json.minisig\""
     }
 
+    #[cfg(unix)]
     fn source(root: &Path, list_ref: ListRef) -> OrasSource {
         OrasSource::new(list_ref, root.join("method-list").join("v2"))
     }
 
+    #[cfg(unix)]
     fn loopback() -> ListRef {
         ListRef::parse_seam("127.0.0.1:5055/tinnlab/txresbench-method-list:v2").unwrap()
     }
