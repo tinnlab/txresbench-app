@@ -352,8 +352,8 @@ fn validate_answers_in(
 ///   output is a static-risk output);
 /// - [`MethodGroup::DynamicRisk`]: group match ONLY (no output tells what
 ///   makes a model dynamic);
-/// - [`MethodGroup::ResponseCall`]: group match ONLY for now (a later
-///   change adds the `call` output).
+/// - [`MethodGroup::ResponseCall`]: group match OR a `call` output (a
+///   declared `call` is a yes/no answer about the treatment failing).
 fn serves_group(m: &Method, group: MethodGroup) -> bool {
     if m.group == group {
         return true;
@@ -366,7 +366,8 @@ fn serves_group(m: &Method, group: MethodGroup) -> bool {
         MethodGroup::StaticRisk => m.own_outputs.iter().any(|o| {
             o.starts_with("p_progression_H") || o.starts_with("p_death_H")
         }),
-        MethodGroup::DynamicRisk | MethodGroup::ResponseCall => false,
+        MethodGroup::DynamicRisk => false,
+        MethodGroup::ResponseCall => declares(&m.own_outputs, "call"),
     }
 }
 
@@ -4570,10 +4571,10 @@ mod tests {
         assert_eq!(v.status, EligibilityStatus::CanRun, "empty ticks = any");
     }
 
-    /// What to predict: with no declared probability outputs, the method's
-    /// group is the only discriminator; a mismatch is `OUTCOME_NOT_MATCHED`
-    /// naming both groups (the output widening of [`serves_group`] has its
-    /// own tests below).
+    /// What to predict: with no declared outputs (no probability output and
+    /// no `call`), the method's group is the only discriminator; a mismatch
+    /// is `OUTCOME_NOT_MATCHED` naming both groups (the output widening of
+    /// [`serves_group`] has its own tests below).
     #[test]
     fn outcome_matches_only_the_answered_group() {
         let m = method_json("fx-call", &[]); // group: response-call
@@ -4840,19 +4841,103 @@ mod tests {
         assert_eq!(v.status, EligibilityStatus::CanRun);
     }
 
+    /// A static-risk method declaring `call` is offered under ResponseCall
+    /// (a declared `call` is a yes/no answer about the treatment failing),
+    /// AND under its own group.
+    #[test]
+    fn static_risk_declaring_call_serves_response_call() {
+        let m = method_json("fx-sr-rc", &[
+            ("group", serde_json::json!("static-risk")),
+            ("group_label", serde_json::json!("Static risk")),
+            ("own_outputs", serde_json::json!(["risk", "call"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        for (group, status) in [
+            (MethodGroup::StaticRisk, EligibilityStatus::CanRun),
+            (MethodGroup::ResponseCall, EligibilityStatus::CanRun),
+        ] {
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                "fx-sr-rc",
+            );
+            assert_eq!(v.status, status, "offered under {group:?}");
+            assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
+    /// A dynamic-risk method declaring `call` is offered under ResponseCall
+    /// too (the `call` output serves the choice regardless of the method's
+    /// own group), AND under its own group.
+    #[test]
+    fn dynamic_risk_declaring_call_serves_response_call() {
+        let m = method_json("fx-dr-rc", &[
+            ("group", serde_json::json!("dynamic-risk")),
+            ("group_label", serde_json::json!("Dynamic risk")),
+            ("own_outputs", serde_json::json!(["risk", "call"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        for (group, status) in [
+            (MethodGroup::DynamicRisk, EligibilityStatus::CanRun),
+            (MethodGroup::ResponseCall, EligibilityStatus::CanRun),
+        ] {
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                "fx-dr-rc",
+            );
+            assert_eq!(v.status, status, "offered under {group:?}");
+            assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
+    /// A response-probability method declaring `call` is offered under
+    /// ResponseCall (and still under its own group).
+    #[test]
+    fn response_probability_declaring_call_serves_response_call() {
+        let m = method_json("fx-rp-rc", &[
+            ("group", serde_json::json!("response-probability")),
+            ("group_label", serde_json::json!("Response probability")),
+            ("own_outputs", serde_json::json!(["risk", "call"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        for (group, status) in [
+            (MethodGroup::ResponseProbability, EligibilityStatus::CanRun),
+            (MethodGroup::ResponseCall, EligibilityStatus::CanRun),
+        ] {
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                "fx-rp-rc",
+            );
+            assert_eq!(v.status, status, "offered under {group:?}");
+            assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
     /// The output widening over the SHIPPED catalogue: with the answers set
     /// to only `method_group`, how many of the RUNNABLE methods are offered
     /// under each choice, what the group-alone count is, and that the pure
     /// rule ([`serves_group`]) and the engine verdicts agree. The counts are
     /// pinned AND derived (a catalogue drift in either direction fails); the
-    /// ResponseCall choice must stay at the group-only count in this commit.
+    /// ResponseCall offered count (241) includes the runnable methods
+    /// declaring a `call` output, while its group-alone count stays 172.
     #[test]
     fn embedded_catalogue_offered_counts_per_choice() {
         let cat = &crate::modules::method_list::builtin().catalogue;
         let runnable: Vec<&Method> = cat.methods.iter().filter(|m| m.runnable).collect();
         assert_eq!(runnable.len(), 359, "the shipped catalogue's runnable rows");
         let choices = [
-            (MethodGroup::ResponseCall, 172, 172),
+            (MethodGroup::ResponseCall, 241, 172),
             (MethodGroup::ResponseProbability, 33, 32),
             (MethodGroup::StaticRisk, 146, 106),
             (MethodGroup::DynamicRisk, 49, 49),
