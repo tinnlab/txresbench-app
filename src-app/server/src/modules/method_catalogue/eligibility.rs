@@ -96,7 +96,9 @@
 //! The three new hard reason codes — [`ReasonCode::DiseaseNotMatched`],
 //! [`ReasonCode::TreatmentNotMatched`], [`ReasonCode::OutcomeNotMatched`] —
 //! are pushed in that order, BEFORE the marker/schedule reasons, and make the
-//! verdict `cannot_run`. An answer id outside the catalogue's `filter_options`
+//! verdict `cannot_run`. A method is also offered under a choice by the
+//! outputs it declares (see [`serves_group`]). An answer id outside the
+//! catalogue's `filter_options`
 //! is [`MethodFilterError`] (the HTTP surface's `422 UNKNOWN_DISEASE_GROUP` /
 //! `UNKNOWN_TREATMENT_CLASS`), never a silent "any". The in-process seams
 //! ([`eligibility`], [`eligibility_ignoring_filters`]) never apply the answers:
@@ -336,6 +338,21 @@ fn validate_answers_in(
     Ok(())
 }
 
+/// Whether a declared output is a survival-probability column of the closed
+/// vocabulary: `p_progression_H*` / `p_death_H*` (the wildcard forms) or
+/// `p_progression_H<digits>` / `p_death_H<digits>` (one concrete horizon).
+/// The prefix alone is not the vocabulary, and a later syllable — say a
+/// made-up `p_death_Hazard` — is NOT a survival-probability output even
+/// though it shares the prefix (the raw `starts_with` check would have
+/// matched it).
+fn is_survival_probability_output(output: &str) -> bool {
+    ["p_progression_H", "p_death_H"].iter().any(|prefix| match output.strip_prefix(prefix) {
+        Some("*") => true,
+        Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    })
+}
+
 /// Whether a method is offered under a "what to predict" choice: a method is
 /// offered under a choice when its own group is that choice OR it declares an
 /// output that serves the choice.
@@ -347,9 +364,9 @@ fn validate_answers_in(
 ///
 /// - [`MethodGroup::ResponseProbability`]: group match OR a `p_no_response`
 ///   / `p_progressive_disease` output;
-/// - [`MethodGroup::StaticRisk`]: group match OR any output in the
-///   `p_progression_H*` / `p_death_H*` families (a survival-probability
-///   output is a static-risk output);
+/// - [`MethodGroup::StaticRisk`]: group match OR any survival-probability
+///   output ([`is_survival_probability_output`]) — a survival-probability
+///   output is a static-risk output;
 /// - [`MethodGroup::DynamicRisk`]: group match ONLY (no output tells what
 ///   makes a model dynamic);
 /// - [`MethodGroup::ResponseCall`]: group match OR a `call` output (a
@@ -363,9 +380,9 @@ fn serves_group(m: &Method, group: MethodGroup) -> bool {
             declares(&m.own_outputs, "p_no_response")
                 || declares(&m.own_outputs, "p_progressive_disease")
         }
-        MethodGroup::StaticRisk => m.own_outputs.iter().any(|o| {
-            o.starts_with("p_progression_H") || o.starts_with("p_death_H")
-        }),
+        MethodGroup::StaticRisk => {
+            m.own_outputs.iter().any(|o| is_survival_probability_output(o))
+        }
         MethodGroup::DynamicRisk => false,
         MethodGroup::ResponseCall => declares(&m.own_outputs, "call"),
     }
@@ -1478,10 +1495,11 @@ fn inventory_method(
         // the app's measured-time calibration (R2-3 — a method the app has
         // already run estimates with its own measured per-fold seconds). The
         // request's `mode` is threaded through too (crosschecked-chances):
-        // a learning run's row for a method that learns carries the
-        // cross-check time factor, so the "Fast only" preset and the row's
-        // time read ONE number — the estimate engine never duplicates the
-        // multiplication in the UI.
+        // a learning run's row for a method that learns AND returns its own
+        // chance carries the cross-check time factor (a fitted score-only or
+        // fixed-rule method keeps today's number), so the "Fast only" preset
+        // and the row's time read ONE number — the estimate engine never
+        // duplicates the multiplication in the UI.
         estimated_seconds: calibration::calibrated_estimate_seconds_for_mode(
             m,
             inv.patients,
@@ -3762,11 +3780,16 @@ mod tests {
     /// train mode — a learner at a 30 s base becomes 120 s (over the 60 s
     /// ceiling, so it drops out of Fast on a learning run), a fixed-rule
     /// method stays 30 s, and an absent mode is today's number. The factor is
-    /// applied HERE (server-side), never in the UI.
+    /// applied HERE (server-side), never in the UI. The factor belongs to a
+    /// `fitted` method that returns its own chance, so the fixture declares
+    /// one (`method_json`'s `own_outputs` defaults to []): a fitted
+    /// score-only method keeps today's number on a learning run, and the 120 s
+    /// expectation below is the own-chance case.
     #[test]
     fn inventory_rows_carry_the_crosscheck_factor_in_train_mode() {
         let learner = method_json("fx-learner", &[
             ("fitted", serde_json::json!(true)),
+            ("own_outputs", serde_json::json!(["risk", "p_death_H*"])),
             ("timing", serde_json::json!({
                 "base_seconds_per_fold": 30.0, "benchmarked_units": 1, "quality": "measured"})),
         ]);
@@ -4660,6 +4683,34 @@ mod tests {
         }
     }
 
+    /// A static-risk method declaring `p_progressive_disease` is offered under
+    /// ResponseProbability (the response-probability output serves the
+    /// choice), AND under its own group.
+    #[test]
+    fn static_risk_declaring_p_progressive_disease_serves_response_probability() {
+        let m = method_json("fx-sr-pd", &[
+            ("group", serde_json::json!("static-risk")),
+            ("group_label", serde_json::json!("Static risk")),
+            ("own_outputs", serde_json::json!(["risk", "p_progressive_disease"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        for (group, status) in [
+            (MethodGroup::StaticRisk, EligibilityStatus::CanRun),
+            (MethodGroup::ResponseProbability, EligibilityStatus::CanRun),
+        ] {
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                "fx-sr-pd",
+            );
+            assert_eq!(v.status, status, "offered under {group:?}");
+            assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
     /// A response-probability method declaring a `p_progression_H*` /
     /// `p_death_H*` output is offered under StaticRisk (declared survival
     /// probabilities serve static-risk choices), and still under its own
@@ -4694,6 +4745,41 @@ mod tests {
                 assert_eq!(v.status, status, "{output}: offered under {group:?}");
                 assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
             }
+        }
+    }
+
+    /// A made-up `…_Hazard` output is NOT a survival-probability output: the
+    /// vocabulary is `p_progression_H*` / `p_death_H*` or
+    /// `p_progression_H<digits>` / `p_death_H<digits>`, so a response-
+    /// probability method declaring `p_death_Hazard` (or its progression
+    /// twin) is NOT offered under StaticRisk (the raw `starts_with` check
+    /// would have matched the shared prefix).
+    #[test]
+    fn made_up_hazard_suffix_does_not_serve_static_risk() {
+        for (output, id) in [
+            ("p_death_Hazard", "fx-rp-death-hazard"),
+            ("p_progression_Hazard", "fx-rp-prog-hazard"),
+        ] {
+            let m = method_json(id, &[
+                ("group", serde_json::json!("response-probability")),
+                ("group_label", serde_json::json!("Response probability")),
+                ("own_outputs", serde_json::json!(["risk", output])),
+            ]);
+            let cat = one_method_catalogue(m);
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(MethodGroup::StaticRisk),
+                    ..Default::default()
+                }),
+                id,
+            );
+            assert_eq!(
+                v.status,
+                EligibilityStatus::CannotRun,
+                "{output} is not a survival-probability output"
+            );
+            assert!(code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
         }
     }
 
