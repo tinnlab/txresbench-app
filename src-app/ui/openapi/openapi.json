@@ -10,7 +10,7 @@
         "tags": [
           "localsession"
         ],
-        "description": "Mint a permanent local session for the single owner (no login screen)",
+        "description": "Mint a local session for the single owner (no login screen): the access token lasts the configured hours and the app renews it with the returned refresh token",
         "operationId": "LocalSession.create",
         "responses": {
           "200": {

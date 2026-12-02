@@ -369,7 +369,12 @@ describe('txrhelp module (TEST-HELP-4)', () => {
           p !== 'src-app/server/src/modules/pretrained_catalogue/eligibility.rs' &&
           p !== 'src-app/server/src/modules/execution_engine/migrations/202611260001_txr_timing_samples_crosschecked.sql' &&
           p !== 'src-app/server/tests/sqlite/apply_chain.rs' &&
-          p !== 'src-app/server/tests/sqlite/final_layout.rs',
+          p !== 'src-app/server/tests/sqlite/final_layout.rs' &&
+          // session-token-renewal: the local session's access token is NOT
+          // permanent — the OpenAPI description (localsession/mod.rs) and the
+          // renewal integration test (tests/auth/mod.rs) move with the item.
+          p !== 'src-app/server/src/modules/localsession/mod.rs' &&
+          p !== 'src-app/server/tests/auth/mod.rs',
       ),
     ).toEqual([])
     // app-shell ITEM-1 (its DRIFT-1): the desktop window's minimum size — the one

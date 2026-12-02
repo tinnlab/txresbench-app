@@ -421,7 +421,12 @@ describe('txrresults module (TEST-UR-13)', () => {
           // sanctioned above; the regenerated client + openapi likewise);
           // the demo replay test pins that a replay has none recorded.
           p !== 'src-app/server/src/modules/execution_engine/predictions.rs' &&
-          p !== 'src-app/server/src/modules/demo/replay.rs',
+          p !== 'src-app/server/src/modules/demo/replay.rs' &&
+          // session-token-renewal: the local session's access token is NOT
+          // permanent — the OpenAPI description (localsession/mod.rs) and the
+          // renewal integration test (tests/auth/mod.rs) move with the item.
+          p !== 'src-app/server/src/modules/localsession/mod.rs' &&
+          p !== 'src-app/server/tests/auth/mod.rs',
       ),
     ).toEqual([])
   })

@@ -4,7 +4,10 @@
 //! shell mints the owner session through the Tauri `auto_login` command. The
 //! plain HTTP server (web-service mode, browsers) needs the same mint as a
 //! route: `POST /api/session/local` provisions the single owner on first run
-//! (idempotent) and returns a permanent session for them, using the SAME
+//! (idempotent) and returns a session for them whose access token lasts the
+//! configured hours (`access_token_expiry_hours`) and is renewed by the app
+//! with the session's refresh token (`POST /api/auth/refresh`) — NOT a
+//! permanent session. It uses the SAME
 //! `txresbench_auth::auth::refresh_tokens::mint_session_tokens` path every server
 //! login uses — so local sessions are revocable and pruned like any other.
 //!
@@ -96,8 +99,10 @@ pub async fn ensure_owner(pool: &SqlitePool) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Mint a permanent session for the single local owner (mirrors the desktop
-/// harness's `SingleUserStrategy::mint_owner_login`).
+/// Mint a session for the single local owner — the access token lasts the
+/// configured `access_token_expiry_hours`, and the app renews the session
+/// with the returned refresh token (the desktop
+/// harness's `SingleUserStrategy::mint_owner_login` analogue).
 pub async fn mint_owner_session(pool: &SqlitePool, jwt: &JwtService) -> Result<LocalSession, AppError> {
     let owner = UserRepository::new(pool.clone())
         .get_by_username(OWNER_USERNAME)
@@ -177,7 +182,10 @@ impl AppModule for LocalSessionModule {
 }
 
 fn docs(op: TransformOperation) -> TransformOperation {
-    op.description("Mint a permanent local session for the single owner (no login screen)")
+    op.description(
+        "Mint a local session for the single owner (no login screen): the access token lasts \
+         the configured hours and the app renews it with the returned refresh token",
+    )
         .id("LocalSession.create")
         .tag("localsession")
         .response::<200, Json<LocalSession>>()

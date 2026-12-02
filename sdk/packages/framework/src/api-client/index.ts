@@ -18,6 +18,8 @@ export {
   getExtraHeaders,
   setExtraHeadersProvider,
   setUnauthorizedHandler,
+  setUnauthorizedMessage,
+  runUnauthorizedHandler,
 } from './core'
 export type { FileUploadProgressCallback } from './core'
 export { createSSEHandler } from './sse-types'

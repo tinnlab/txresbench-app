@@ -14,9 +14,16 @@ import { Session } from '@/modules/session/Session.store'
  * the mint automatically (3 tries, backoff) and after the last try the
  * guard shows "We could not start the app" with the plain reason and a
  * Retry button.
+ *
+ * The access token expires after the configured hours. The store then
+ * renews it via the refresh token (`renewSession`, single-flight) before
+ * any request surfaces; when BOTH the refresh and the re-mint fail the
+ * store flips `ended` and THIS guard replaces the whole app with a plain
+ * "Your session ended" state — the server's raw "Invalid or expired token"
+ * text is never shown here, and "Try again" re-runs the renewal.
  */
 export function SessionGuard({ children }: { children: ReactNode }) {
-  const { ready, error, minting, slow } = Session
+  const { ready, error, minting, slow, ended } = Session
 
   // Backstop kick: `session/module.tsx::initialize` starts the mint, but a route
   // that mounts without a module-initialize (remounts, deep links) must still
@@ -24,6 +31,38 @@ export function SessionGuard({ children }: { children: ReactNode }) {
   useEffect(() => {
     void Session.initSession()
   }, [])
+
+  if (ended) {
+    return (
+      <div
+        data-testid="session-ended"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          minHeight: '100dvh',
+          gap: 12,
+          padding: 24,
+          fontFamily: 'inherit',
+          textAlign: 'center',
+        }}
+      >
+        <h1 style={{ margin: 0, fontSize: 22 }}>Your session ended</h1>
+        <p data-allow-custom-color style={{ margin: 0, color: 'var(--txr-text-2)', maxWidth: 520 }}>
+          Reload the window to continue.
+        </p>
+        <Button
+          data-testid="session-try-again"
+          onClick={() => {
+            void Session.renewSession()
+          }}
+        >
+          Try again
+        </Button>
+      </div>
+    )
+  }
 
   if (error) {
     return (

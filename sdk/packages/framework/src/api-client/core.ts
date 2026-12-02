@@ -130,6 +130,35 @@ export const setUnauthorizedHandler = (
   onUnauthorized = handler
 }
 
+/** The ONE failure line a 401 that survived the renewal machinery gets. */
+let unauthorizedMessage: string | null = null
+
+/** Register (or clear) the plain message the transport throws for a 401 on
+ *  a non-exempt request when the unauthorized handler already ran and the
+ *  response is STILL 401 (renewal failed, or it succeeded and the retry
+ *  came back 401 again). The app's session store sets it once — every view
+ *  then sees that ONE line instead of the server's raw body text
+ *  ("Invalid or expired token: …"). `status` stays 401 so callers can
+ *  still branch on it. With none set, today's behavior is untouched. */
+export const setUnauthorizedMessage = (text: string | null): void => {
+  unauthorizedMessage = text
+}
+
+/** Run the registered unauthorized handler (if any) and resolve with its
+ *  verdict — `false` when none is registered, or when the handler itself
+ *  rejects (the caller then keeps its original 401).
+ *
+ *  This is the SAME renewal `callAsync`'s 401/retry branch runs; it is
+ *  exported for transport users that open a request by hand instead of
+ *  through `callAsync` — the agent engine's SSE stream is a raw
+ *  authenticated `fetch` (EventSource cannot set an `Authorization`
+ *  header), so its 401 path must call the identical renewal or it would
+ *  reconnect forever with the expired token. */
+export const runUnauthorizedHandler = (): Promise<boolean> => {
+  if (!onUnauthorized) return Promise.resolve(false)
+  return onUnauthorized().catch(() => false)
+}
+
 // Endpoints where a 401 is a NORMAL outcome (bad credentials, revoked
 // refresh token, wrong link password, …) — never trigger a silent
 // refresh + retry for these, or a failed login would burn a rotation
@@ -148,6 +177,11 @@ const AUTH_REFRESH_EXEMPT = new Set<string>([
   // wrong-password attempt doesn't burn a refresh rotation and silently
   // re-submit the mutation.
   'POST /api/auth/password',
+  // The app's local-session MINT (`Session.store`'s renewal fallback): a
+  // 401 here means the mint itself failed, not that the session expired —
+  // re-entering the renewal would await the renewal's own in-flight
+  // promise forever (the mint IS the renewal), so it is exempt too.
+  'POST /api/session/local',
 ])
 
 // Token-minting endpoints where a BROWSER client opts in to cookie-mode
@@ -617,30 +651,57 @@ const performCall = async <TResponse = unknown>(
       // rotate it via /api/auth/refresh, then retry the request ONCE
       // with the fresh token. Safe for the SSE branch too — at this
       // point no stream bytes have been consumed. Skipped for the auth
-      // endpoints where 401 is a normal outcome, and when no handler is
-      // registered (auth store not initialized yet). A false return
-      // (refresh failed → session cleared) falls through to the normal
-      // 401 error handling below.
-      if (
-        response.status === 401 &&
-        onUnauthorized &&
-        !AUTH_REFRESH_EXEMPT.has(endpointUrl)
-      ) {
-        // The handler (Auth.store.refreshSession) is internally guarded,
-        // but its navigator.locks.request wrapper can itself reject in
-        // edge webview states — never let that replace the original 401.
-        const refreshed = await onUnauthorized().catch(() => false)
-        if (refreshed) {
-          const freshToken = getAuthToken()
-          if (freshToken) {
-            headers['Authorization'] = `Bearer ${freshToken}`
-          }
+      // endpoints where 401 is a normal outcome; a late 401 whose token
+      // a sibling already renewed is retried directly, and only when
+      // neither applies is the handler consulted (no handler registered
+      // → no refresh, today's behavior). A false return (refresh failed)
+      // falls through to the 401 error handling below.
+      if (response.status === 401 && !AUTH_REFRESH_EXEMPT.has(endpointUrl)) {
+        const currentToken = getAuthToken()
+        if (currentToken && currentToken !== token) {
+          // A LATE 401: this request was sent with the old bearer, but a
+          // sibling request's 401 already ran the renewal and rotated the
+          // token while this response was in flight. The token is already
+          // fresh — retry ONCE with it and never run the handler here, or
+          // every straggler 401 would burn another rotation.
+          headers['Authorization'] = `Bearer ${currentToken}`
           response = await fetch(`${bUrl}${endpointPath}`, {
             method,
             headers,
             body,
             signal: abortController?.signal,
           })
+        } else if (onUnauthorized) {
+          // The handler (Auth.store.refreshSession) is internally guarded,
+          // but its navigator.locks.request wrapper can itself reject in
+          // edge webview states — never let that replace the original 401.
+          const refreshed = await onUnauthorized().catch(() => false)
+          if (refreshed) {
+            const freshToken = getAuthToken()
+            if (freshToken) {
+              headers['Authorization'] = `Bearer ${freshToken}`
+            }
+            response = await fetch(`${bUrl}${endpointPath}`, {
+              method,
+              headers,
+              body,
+              signal: abortController?.signal,
+            })
+          }
+        }
+        // Still a 401 after the renewal machinery ran (renewal failed, or
+        // it succeeded and the retry came back 401 again): throw the app's
+        // ONE plain line — registered via `setUnauthorizedMessage` —
+        // instead of the server's raw body text ("Invalid or expired
+        // token: …"). `status` stays 401 so callers can still branch on
+        // it. With no message registered, today's behavior is untouched
+        // and the body parse below keeps the server's text.
+        if (response.status === 401 && unauthorizedMessage) {
+          const error = new Error(unauthorizedMessage) as Error & {
+            status: number
+          }
+          error.status = response.status
+          throw error
         }
       }
 
