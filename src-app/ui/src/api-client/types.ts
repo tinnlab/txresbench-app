@@ -648,7 +648,8 @@ export interface EnvRef {
    *  another), so the reference no longer names the env; the caller does,
    *  and the download manager keys its ledger by it. A tag, when present,
    *  must start with `<env_id>-` (the published tag shapes
-   *  `<env_id>-<version>-<arch>` and `<base_id>-<contract>-<arch>-<sha12>`).
+   *  `<env_id>-<version>-<arch>-<sha12>` and
+   *  `<base_id>-<contract>-<arch>-<sha12>`).
    */
   env_id: string
   /**
@@ -692,8 +693,9 @@ export interface EstimateRequest {
   method_ids: string[]
   /**
    * The run kind the numbers are estimated for: `train` (a learning run —
-   *  a method that learns is cross-fitted, see
-   *  [`calibration::CROSSCHECK_TIME_FACTOR`]) or `reuse` (a saved-model
+   *  a method that learns AND returns its own chance is cross-fitted, see
+   *  [`calibration::CROSSCHECK_TIME_FACTOR`]; a fitted score-only or
+   *  fixed-rule method keeps today's number) or `reuse` (a saved-model
    *  predict). Absent (or `null`) is exactly today's estimate — no
    *  cross-check factor and the full calibration snapshot — so existing
    *  callers keep their numbers.
@@ -1104,8 +1106,10 @@ export interface InventoryEligibilityRequest {
   /**
    * The run kind the rows' `estimated_seconds` are for (see
    *  [`EstimateRequest::mode`]): `train` on the method-chosen screen (a
-   *  learning run — a row for a method that learns carries the cross-check
-   *  time factor), `reuse` or absent = today's numbers exactly.
+   *  learning run — a row for a method that learns AND returns its own
+   *  chance carries the cross-check time factor; a fitted score-only or
+   *  fixed-rule method keeps today's number), `reuse` or absent = today's
+   *  numbers exactly.
    */
   mode?: EstimateMode
   /**
@@ -2522,8 +2526,8 @@ export interface PretrainedEligibilityEntry {
 /**
  * The eligibility request body — `model_ids` bounded 1..=200; `inventory` is
  *  PROV-MC-5's `InventoryEligibilityRequest` VERBATIM (imported, not restated),
- *  the same object `ui-models` feeds the methods / merged-model-list
- *  endpoints (the old saved-models / pretrained lists left in round 3).
+ *  the same object `ui-models` feeds the methods / saved-models /
+ *  pretrained list endpoints.
  */
 export interface PretrainedEligibilityRequest {
   inventory: InventoryEligibilityRequest

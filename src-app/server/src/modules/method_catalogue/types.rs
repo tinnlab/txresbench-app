@@ -800,8 +800,10 @@ pub struct InventoryEligibilityRequest {
     pub marker_plan: Option<crate::modules::execution_engine::marker_rank::PlanBlock>,
     /// The run kind the rows' `estimated_seconds` are for (see
     /// [`EstimateRequest::mode`]): `train` on the method-chosen screen (a
-    /// learning run — a row for a method that learns carries the cross-check
-    /// time factor), `reuse` or absent = today's numbers exactly.
+    /// learning run — a row for a method that learns AND returns its own
+    /// chance carries the cross-check time factor; a fitted score-only or
+    /// fixed-rule method keeps today's number), `reuse` or absent = today's
+    /// numbers exactly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<EstimateMode>,
 }
@@ -907,9 +909,10 @@ pub enum ReasonCode {
     /// method's classes joined), `answer` (the ticked classes joined).
     #[serde(rename = "TREATMENT_NOT_MATCHED")]
     TreatmentNotMatched,
-    /// The method's group differs from the filters' answered group (the
-    /// filter-answer filter; a HARD reason). Params: `predicts` (the method's
-    /// group), `answer` (the answered group).
+    /// The method is not offered under the filters' answered group: its own
+    /// group differs from the answered choice AND no output it declares serves
+    /// the choice (the filter-answer filter; a HARD reason). Params:
+    /// `predicts` (the method's group), `answer` (the answered group).
     #[serde(rename = "OUTCOME_NOT_MATCHED")]
     OutcomeNotMatched,
     /// The person chose to leave the no-list methods out (the step-3 choice
@@ -1082,10 +1085,13 @@ pub struct EligibilityResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EstimateMode {
-    /// A learning run: a method that learns from the cohort runs its fit four
-    /// times — once on all patients and three more times on a fold's training
-    /// part — to check its chances, so its estimate carries
-    /// [`calibration::CROSSCHECK_TIME_FACTOR`] when the app has not measured it.
+    /// A learning run: a method that learns from the cohort AND returns its
+    /// own chance runs its fit four times — once on all patients and three
+    /// more times on a fold's training part — to check its chances, so its
+    /// estimate carries [`calibration::CROSSCHECK_TIME_FACTOR`] when the app
+    /// has not measured it. A fitted method that returns only a score (no
+    /// own chance) and every fixed-rule method keep today's number — their
+    /// cost did not change with the cross-check.
     Train,
     /// A saved-model reuse run: the model predicts with no fit — the
     /// estimate is the pre-cross-check numbers, exactly as before.
@@ -1109,8 +1115,9 @@ pub struct EstimateRequest {
     #[serde(default = "default_estimate_at_a_time")]
     pub at_a_time: u32,
     /// The run kind the numbers are estimated for: `train` (a learning run —
-    /// a method that learns is cross-fitted, see
-    /// [`calibration::CROSSCHECK_TIME_FACTOR`]) or `reuse` (a saved-model
+    /// a method that learns AND returns its own chance is cross-fitted, see
+    /// [`calibration::CROSSCHECK_TIME_FACTOR`]; a fitted score-only or
+    /// fixed-rule method keeps today's number) or `reuse` (a saved-model
     /// predict). Absent (or `null`) is exactly today's estimate — no
     /// cross-check factor and the full calibration snapshot — so existing
     /// callers keep their numbers.

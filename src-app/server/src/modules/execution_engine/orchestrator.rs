@@ -3790,7 +3790,9 @@ async fn recompute_run_estimate(
     }
     let calibration = load_timing_calibration(repo).await;
     // The estimate follows the run's own mode (crosschecked-chances): a train
-    // run's numbers carry the cross-check factor for methods that learn; a
+    // run's numbers carry the cross-check factor for methods that learn AND
+    // return their own chance (a fitted score-only or fixed-rule method keeps
+    // today's number); a
     // reuse run is today's numbers. A run whose mode row cannot be read
     // keeps the pre-mode estimate (a display fact — never a run error).
     let estimate_mode = row

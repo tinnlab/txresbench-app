@@ -8920,7 +8920,7 @@
             "type": "string"
           },
           "env_id": {
-            "description": "The env this artifact is: the method's env id for a layer, `base-py` /\n `base-r` for a base. Every layer shares ONE package (and both bases\n another), so the reference no longer names the env; the caller does,\n and the download manager keys its ledger by it. A tag, when present,\n must start with `<env_id>-` (the published tag shapes\n `<env_id>-<version>-<arch>` and `<base_id>-<contract>-<arch>-<sha12>`).",
+            "description": "The env this artifact is: the method's env id for a layer, `base-py` /\n `base-r` for a base. Every layer shares ONE package (and both bases\n another), so the reference no longer names the env; the caller does,\n and the download manager keys its ledger by it. A tag, when present,\n must start with `<env_id>-` (the published tag shapes\n `<env_id>-<version>-<arch>-<sha12>` and\n `<base_id>-<contract>-<arch>-<sha12>`).",
             "type": "string"
           },
           "oci_ref": {
@@ -8946,7 +8946,7 @@
         "description": "The run kind an estimate concerns — the only input the cross-check time\n factor depends on. `train` is a learning run (the method is fitted on the\n uploaded cohort and the shown chances are cross-checked); `reuse` is a\n saved-model predict (no fit, no cross-check).",
         "oneOf": [
           {
-            "description": "A learning run: a method that learns from the cohort runs its fit four\n times — once on all patients and three more times on a fold's training\n part — to check its chances, so its estimate carries\n [`calibration::CROSSCHECK_TIME_FACTOR`] when the app has not measured it.",
+            "description": "A learning run: a method that learns from the cohort AND returns its\n own chance runs its fit four times — once on all patients and three\n more times on a fold's training part — to check its chances, so its\n estimate carries [`calibration::CROSSCHECK_TIME_FACTOR`] when the app\n has not measured it. A fitted method that returns only a score (no\n own chance) and every fixed-rule method keep today's number — their\n cost did not change with the cross-check.",
             "type": "string",
             "const": "train"
           },
@@ -8985,7 +8985,7 @@
             }
           },
           "mode": {
-            "description": "The run kind the numbers are estimated for: `train` (a learning run —\n a method that learns is cross-fitted, see\n [`calibration::CROSSCHECK_TIME_FACTOR`]) or `reuse` (a saved-model\n predict). Absent (or `null`) is exactly today's estimate — no\n cross-check factor and the full calibration snapshot — so existing\n callers keep their numbers.",
+            "description": "The run kind the numbers are estimated for: `train` (a learning run —\n a method that learns AND returns its own chance is cross-fitted, see\n [`calibration::CROSSCHECK_TIME_FACTOR`]; a fitted score-only or\n fixed-rule method keeps today's number) or `reuse` (a saved-model\n predict). Absent (or `null`) is exactly today's estimate — no\n cross-check factor and the full calibration snapshot — so existing\n callers keep their numbers.",
             "anyOf": [
               {
                 "$ref": "#/components/schemas/EstimateMode"
@@ -9851,7 +9851,7 @@
             }
           },
           "mode": {
-            "description": "The run kind the rows' `estimated_seconds` are for (see\n [`EstimateRequest::mode`]): `train` on the method-chosen screen (a\n learning run — a row for a method that learns carries the cross-check\n time factor), `reuse` or absent = today's numbers exactly.",
+            "description": "The run kind the rows' `estimated_seconds` are for (see\n [`EstimateRequest::mode`]): `train` on the method-chosen screen (a\n learning run — a row for a method that learns AND returns its own\n chance carries the cross-check time factor; a fitted score-only or\n fixed-rule method keeps today's number), `reuse` or absent = today's\n numbers exactly.",
             "anyOf": [
               {
                 "$ref": "#/components/schemas/EstimateMode"
@@ -14251,7 +14251,7 @@
             "const": "SURVIVAL_OUTCOME_MISSING"
           },
           {
-            "description": "The method takes an exact number of markers (one, or its panel's\n count) and the file gives it a different number: the run engine's\n marker rule (`bundle::method_marker_set`) would refuse the run with\n `BUNDLE_MARKER_COUNT_UNMET`, so the verdict hides the method instead.\n Params: `expected`, `found`, `markers` (the file markers it would get).",
+            "description": "The method takes an exact number of markers (one, or its panel's\n count) and the file gives it a different number: the run engine's\n marker rule (`bundle::method_marker_set`) would refuse the run with\n `BUNDLE_MARKER_COUNT_UNMET`, so the verdict hides the method instead.\n Params: `expected`, `found`, `file_markers` (the file's own main-marker\n count, companions excluded), `markers` (the file markers it would get).",
             "type": "string",
             "const": "MARKER_COUNT_UNMET"
           },
@@ -14266,7 +14266,7 @@
             "const": "TREATMENT_NOT_MATCHED"
           },
           {
-            "description": "The method's group differs from the filters' answered group (the\n filter-answer filter; a HARD reason). Params: `predicts` (the method's\n group), `answer` (the answered group).",
+            "description": "The method is not offered under the filters' answered group: its own\n group differs from the answered choice AND no output it declares serves\n the choice (the filter-answer filter; a HARD reason). Params:\n `predicts` (the method's group), `answer` (the answered group).",
             "type": "string",
             "const": "OUTCOME_NOT_MATCHED"
           },
