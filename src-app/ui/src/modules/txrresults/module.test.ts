@@ -348,6 +348,11 @@ describe('txrresults module (TEST-UR-13)', () => {
           // fix/wsl-methods-cannot-run (its DRIFT-1): sandbox/config.rs gains
           // `methods_cannot_run_here`, the runner check the method list uses.
           p !== 'src-app/server/src/modules/sandbox/config.rs' &&
+          // many-core-threads: the method process's thread caps and CPU pinning (sandbox env list, spawn, lease)
+          p !== 'src-app/server/src/modules/sandbox/cpu_pin.rs' &&
+          p !== 'src-app/server/src/modules/sandbox/sandbox.rs' &&
+          p !== 'src-app/server/src/modules/sandbox/service.rs' &&
+          p !== 'src-app/server/src/modules/sandbox/stack.rs' &&
           p !== 'src-app/server/tests/method_catalogue/api_test.rs' &&
           p !== 'src-app/server/src/modules/execution_engine/types.rs' &&
           p !== 'src-app/server/src/modules/execution_engine/routes.rs' &&
