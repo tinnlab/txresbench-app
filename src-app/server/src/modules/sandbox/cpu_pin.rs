@@ -29,10 +29,26 @@ pub fn pin_cpus_for(slots: &[u32], allowed: &[usize]) -> Vec<usize> {
     cpus
 }
 
+/// Decide what a run should be pinned to, if anything. `None` when `allowed`
+/// is empty (the mask could not be read — the host runner logs a warning and
+/// keeps the run unpinned), when `slots` is empty (`pin_cpus_for` returns no
+/// CPUs, so there is nothing to pin), and when the pin would cover EVERY
+/// allowed CPU (the child inherits that mask anyway, so the `pre_exec` would
+/// change nothing). Otherwise `Some` of the sorted distinct CPUs
+/// [`pin_cpus_for`] resolves.
+pub(crate) fn pin_for_run(slots: &[u32], allowed: &[usize]) -> Option<Vec<usize>> {
+    let pin = pin_cpus_for(slots, allowed);
+    if pin.is_empty() || pin.len() == allowed.len() {
+        None
+    } else {
+        Some(pin)
+    }
+}
+
 /// The server's own allowed CPUs — its `sched_getaffinity(0, ...)` — as an
 /// ascending list, one entry per CPU in the mask. Empty on failure: pinning is
-/// best-effort, and a run must never fail (or even be logged loudly) because
-/// the CPU mask could not be read.
+/// best-effort, and a run must never fail because the CPU mask could not be
+/// read — the host runner logs a warning and continues unpinned.
 #[cfg(target_os = "linux")]
 pub fn allowed_cpus() -> Vec<usize> {
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -127,6 +143,20 @@ mod tests {
         // No slots or no allowed CPUs: no pinning.
         assert!(pin_cpus_for(&[], &[1, 2, 3]).is_empty());
         assert!(pin_cpus_for(&[0, 1], &[]).is_empty());
+    }
+
+    #[test]
+    fn pin_for_run_decides_whether_and_what_to_pin() {
+        // Slots [0, 1] over a 4-CPU allowed set pin to the first two CPUs only.
+        assert_eq!(pin_for_run(&[0, 1], &[4, 5, 6, 7]), Some(vec![4, 5]));
+        // Slots covering every allowed CPU: pinning changes nothing -> None.
+        assert_eq!(pin_for_run(&[0, 1, 2, 3], &[4, 5, 6, 7]), None);
+        // One allowed CPU: any non-empty pin covers it -> None.
+        assert_eq!(pin_for_run(&[0], &[4]), None);
+        // Empty allowed (mask unreadable): no pinning.
+        assert_eq!(pin_for_run(&[0, 1], &[]), None);
+        // Empty slots: nothing to pin.
+        assert_eq!(pin_for_run(&[], &[4, 5, 6, 7]), None);
     }
 
     #[cfg(target_os = "linux")]

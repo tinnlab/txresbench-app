@@ -78,6 +78,9 @@ pub(crate) const ROOTFS_BIND_PATHS: [&str; 6] =
 /// BLAS/LAPACK + OpenMP trio (kept in their pin order); the rest cap
 /// TensorFlow's intra/inter-op pools, numexpr, numba, loky (joblib), polars,
 /// rayon and R's pools (data.table, mclapply) plus the OpenMP hard limit.
+/// numba, numexpr and OpenMP treat the value as a hard maximum, so a method
+/// that asks for more threads than its budget is clipped or refused by the
+/// library; that is intended (the contract says "at most `threads` threads").
 pub(crate) const THREAD_CAP_VARS: &[&str] = &[
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",

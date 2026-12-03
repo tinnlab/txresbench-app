@@ -400,8 +400,10 @@ pub async fn run_method_in_stack(
     // Each concurrent run gets CPUs of its own (DEC-12's thread rule; the WSL
     // agent pins the same way — here the Linux host pins bwrap itself, so
     // nproc / sched_getaffinity / TF-OpenMP sizing see the budget, not the
-    // server's cores). The lease lives until the child exits (dropped with
-    // `setup` below); a slot shortage never fails a run (the allocator never
+    // server's cores). The lease lives until the child exits — it is dropped
+    // right after `drop(setup)` below, once the child has finished, and on
+    // every early return through RAII (a `?` after this point drops the lease
+    // with the locals); a slot shortage never fails a run (the allocator never
     // waits) and a failed `sched_getaffinity` degrades to no pinning.
     let cpu_lease = super::cpu_slots::global().take(req.n_cpu.max(1) as usize);
     let allowed = super::cpu_pin::allowed_cpus();
@@ -410,12 +412,7 @@ pub async fn run_method_in_stack(
             "sandbox: host CPU affinity unreadable; method run left unpinned (best-effort CPU budget)"
         );
     }
-    let pin = {
-        let pin = super::cpu_pin::pin_cpus_for(cpu_lease.slots(), &allowed);
-        // Pinning to every allowed CPU changes nothing (the child inherits
-        // that mask anyway), so skip the pre_exec in that case.
-        (pin.len() < allowed.len()).then_some(pin)
-    };
+    let pin = super::cpu_pin::pin_for_run(cpu_lease.slots(), &allowed);
     let child = super::sandbox::spawn_argv_child(&setup, &caps, argv, pin.as_deref())?;
 
     // ── drive: live log frames + milestones, capped capture, timeout ────────
