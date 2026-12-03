@@ -435,7 +435,12 @@ describe('txrrun module (TEST-RUN-01)', () => {
           // own test — `frontend_catalog.rs` (the manifest above supplies
           // the merged list's two actions).
           p !== 'src-app/server/src/modules/mcp/frontend_catalog.rs' &&
-          p !== 'src-app/server/src/modules/history_store/repository.rs',
+          p !== 'src-app/server/src/modules/history_store/repository.rs' &&
+          // session-token-renewal: the local session's access token is NOT
+          // permanent — the OpenAPI description (localsession/mod.rs) and the
+          // renewal integration test (tests/auth/mod.rs) move with the item.
+          p !== 'src-app/server/src/modules/localsession/mod.rs' &&
+          p !== 'src-app/server/tests/auth/mod.rs',
       ),
     ).toEqual([])
     // The ITEM-13 provider-file exception (DRIFT-1 #3) — the ui-list

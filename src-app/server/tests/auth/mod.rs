@@ -10,6 +10,7 @@
 //! extractor, and the Users group holds `jobs::use` by default.
 
 use serde_json::{json, Value};
+use txresbench_auth::auth::jwt::{JwtService, JwtSettings};
 
 use crate::common::TestServer;
 
@@ -396,5 +397,129 @@ async fn admin_password_reset_revokes_the_targets_existing_sessions() {
         get_runs_status(&server, &fresh_access).await,
         200,
         "the victim can sign in again with the new password"
+    );
+}
+
+// ─── session-token-renewal: the local session's access token is NOT
+// ─── permanent — the app renews it with the refresh token, and an expired
+// ─── access token is refused while the refreshed one passes. ───────────────
+
+/// The harness's rendered `jwt.secret` (tests/common/mod.rs) — the ONLY
+/// signer the spawned server accepts, so an expired token minted here with
+/// the same settings is exactly what the server would have issued.
+const HARNESS_JWT_SECRET: &str = "test-secret-key-for-jwt-tokens-min-32-chars-long";
+
+#[tokio::test]
+async fn local_session_rotates_on_refresh_and_refuses_an_expired_access_token() {
+    let server = TestServer::spawn().await;
+
+    // POST /api/session/local provisions the owner (idempotent first run) and
+    // mints the session: access + refresh token.
+    let resp = server
+        .client
+        .post(server.api_url("/session/local"))
+        .send()
+        .await
+        .expect("POST /session/local");
+    assert_eq!(resp.status().as_u16(), 200, "session/local mints the owner session");
+    let body: Value = resp.json().await.expect("session/local json");
+    let access = body["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_string();
+    let refresh = body["refresh_token"]
+        .as_str()
+        .expect("refresh_token")
+        .to_string();
+    let owner_id = body["user"]["id"]
+        .as_str()
+        .expect("user.id")
+        .to_string();
+    assert!(!access.is_empty() && !refresh.is_empty(), "the mint carries both tokens");
+
+    // The minted access token works on /auth/me.
+    let me = server
+        .client
+        .get(server.api_url("/auth/me"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .expect("GET /auth/me (minted)");
+    assert_eq!(me.status().as_u16(), 200, "the minted access token authenticates /auth/me");
+
+    // POST /api/auth/refresh with the refresh token in the body → 200 and a
+    // NEW pair (the server ROTATES: the new refresh token must be kept).
+    let refreshed = server
+        .client
+        .post(server.api_url("/auth/refresh"))
+        .json(&json!({ "refresh_token": refresh }))
+        .send()
+        .await
+        .expect("POST /auth/refresh");
+    assert_eq!(
+        refreshed.status().as_u16(),
+        200,
+        "the local session's refresh token is accepted by /auth/refresh"
+    );
+    let pair: Value = refreshed.json().await.expect("refresh json");
+    let new_access = pair["access_token"].as_str().expect("new access token").to_string();
+    let new_refresh = pair["refresh_token"].as_str().expect("new refresh token").to_string();
+    // The REFRESH token rotates (a fresh jti — byte-observable). The access
+    // token is a fresh mint too, but its claims are a pure function of the
+    // second, so within the same second it is byte-identical — the rotation
+    // proof is the refresh token, and the access token's freshness is proven
+    // by /auth/me below.
+    assert_ne!(new_refresh, refresh, "refresh rotates the refresh token (new jti)");
+    assert!(!new_access.is_empty(), "the refresh response carries a new access token");
+
+    // The refreshed access token passes /auth/me.
+    let me2 = server
+        .client
+        .get(server.api_url("/auth/me"))
+        .bearer_auth(&new_access)
+        .send()
+        .await
+        .expect("GET /auth/me (refreshed)");
+    assert_eq!(me2.status().as_u16(), 200, "the refreshed access token authenticates /auth/me");
+
+    // NEGATIVE CONTROL — an already-EXPIRED access token (same signer, same
+    // identity, `exp` in the past) is refused: 401 with INVALID_TOKEN (the
+    // expiry verdict, not a token-version/identity verdict).
+    let owner_uuid = uuid::Uuid::parse_str(&owner_id).expect("user.id is a uuid");
+    let jwt = JwtService::new(JwtSettings {
+        secret: HARNESS_JWT_SECRET.to_string(),
+        issuer: "txresbench".to_string(),
+        audience: "txresbench-api".to_string(),
+        access_token_expiry_hours: 24,
+        refresh_token_expiry_days: 30,
+        access_token_expiry_seconds: None,
+    });
+    let expired = jwt
+        .generate_tokens_with_jti_expiry(
+            owner_uuid,
+            "admin",
+            "admin@localhost",
+            true,
+            -1, // access TTL in the past → already expired
+            30,
+            0, // a fresh owner has token_version 0 (migration default)
+        )
+        .expect("mint an expired token for the owner");
+    let me_expired = server
+        .client
+        .get(server.api_url("/auth/me"))
+        .bearer_auth(&expired.pair.access_token)
+        .send()
+        .await
+        .expect("GET /auth/me (expired)");
+    assert_eq!(
+        me_expired.status().as_u16(),
+        401,
+        "an expired access token must be refused"
+    );
+    let err_body: Value = me_expired.json().await.expect("expired /auth/me json");
+    assert_eq!(
+        err_body["error_code"], "INVALID_TOKEN",
+        "the refusal is the EXPIRY verdict (not a version/identity mismatch)"
     );
 }

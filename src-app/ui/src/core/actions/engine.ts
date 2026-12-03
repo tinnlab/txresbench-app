@@ -4,6 +4,7 @@ import {
   getAuthToken,
   getBaseUrl,
   getExtraHeaders,
+  runUnauthorizedHandler,
 } from '@txresbench/framework/api-client'
 import { isDocumentUnloading } from '@txresbench/framework/sync'
 import { onAgentConnected, onAgentDisconnected } from './capabilityReport'
@@ -264,26 +265,54 @@ async function connectOnce(myEpoch: number): Promise<void> {
   const abort = new AbortController()
   activeAbort = abort
 
-  const response = await fetch(
-    `${baseUrl}/api/mcp/agent/stream?session_id=${encodeURIComponent(sessionId)}`,
-    {
-      headers: {
-        ...extraHeaders,
-        Authorization: `Bearer ${token}`,
-        Accept: 'text/event-stream',
+  // The `Authorization` header is re-read on EVERY attempt so a 401 →
+  // renewal → retry uses the fresh access token. Exactly ONE renewal retry:
+  // a second 401 with a renewed token is a real failure, not a blip.
+  let response: Response
+  for (let attempt = 0; ; attempt++) {
+    const currentToken = getAuthToken()
+    if (!currentToken || !sessionId) {
+      // The token vanished while we were waiting on the renewal — quietly
+      // back off and let the loop re-try (like the no-token return above).
+      abort.abort()
+      return
+    }
+
+    response = await fetch(
+      `${baseUrl}/api/mcp/agent/stream?session_id=${encodeURIComponent(sessionId)}`,
+      {
+        headers: {
+          ...extraHeaders,
+          Authorization: `Bearer ${currentToken}`,
+          Accept: 'text/event-stream',
+        },
+        signal: abort.signal,
       },
-      signal: abort.signal,
-    },
-  )
+    )
 
-  // Superseded while the fetch was in flight.
-  if (!started || myEpoch !== epoch) {
-    abort.abort()
-    return
-  }
+    // Superseded while the fetch was in flight.
+    if (!started || myEpoch !== epoch) {
+      abort.abort()
+      return
+    }
 
-  if (!response.ok || !response.body) {
-    throw new Error(`[actions] agent stream failed: ${response.status}`)
+    if (response.status === 401) {
+      // Expired access token: run the SAME renewal the transport runs inside
+      // `callAsync`'s 401/retry branch (the session store's single-flight
+      // `renewSession`) and retry once with the fresh token. Without this the
+      // loop reconnected with the expired token forever.
+      if (attempt > 0) {
+        throw new Error(`[actions] agent stream failed: ${response.status}`)
+      }
+      const renewed = await runUnauthorizedHandler()
+      if (renewed) continue
+      throw new Error(`[actions] agent stream failed: ${response.status}`)
+    }
+
+    if (!response.ok || !response.body) {
+      throw new Error(`[actions] agent stream failed: ${response.status}`)
+    }
+    break
   }
 
   const stabilityTimer = globalThis.setTimeout(() => {
