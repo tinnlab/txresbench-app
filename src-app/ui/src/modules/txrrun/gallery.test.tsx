@@ -219,7 +219,9 @@ describe('ChooseMethodsPage gallery stories through the mock layer (single-marke
     ).toBeTruthy()
     expect(screen.getByTestId('txr-method-picker')).toBeTruthy()
     // No fabricated sentence: the ranking has no answer, so the line shows
-    // nothing (the method list keeps today's verdicts).
+    // nothing (the method list keeps today's verdicts). A call failure that
+    // is NOT the named 413 RUN_TOO_LARGE keeps main's behaviour — only that
+    // rejection surfaces the server's message on the line.
     expect(screen.queryByTestId('txr-run-single-marker-line')).toBeNull()
   })
 
@@ -238,6 +240,8 @@ describe('ChooseMethodsPage gallery stories through the mock layer (single-marke
       screen.getByRole('heading', { name: /^Choose the methods and settings$/ }),
     ).toBeTruthy()
     expect(screen.getByTestId('txr-method-picker')).toBeTruthy()
+    // The plain failure carries no status/error_code: the line stays away
+    // (main's behaviour — only the 413 RUN_TOO_LARGE rejection surfaces here).
     expect(screen.queryByTestId('txr-run-single-marker-line')).toBeNull()
   })
 })

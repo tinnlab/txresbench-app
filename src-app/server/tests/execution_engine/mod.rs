@@ -49,6 +49,7 @@ use txresbench::modules::sandbox::stack::{
 use txresbench_core::AppError;
 
 mod api_test;
+mod body_limit_test;
 mod bundle_test;
 mod covariates_test;
 mod predictions_test;

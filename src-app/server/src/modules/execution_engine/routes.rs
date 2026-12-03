@@ -31,6 +31,15 @@
 //!   terminal-run answer, grown here; PROV-EE-6 names only the method-level
 //!   conflicts), `METHOD_NOT_ACTIVE` / `METHOD_NOT_SKIPPABLE`,
 //!   `PREDICTIONS_UNAVAILABLE` (no finished method's column yet).
+//! - `413` — `RUN_TOO_LARGE` (bug-run-request-size): the run create +
+//!   marker-ranking request bodies (the parsed tables) over the app config's
+//!   `runs.max_body_bytes` (256 MiB default). The over-limit body is read +
+//!   discarded (up to 4x the limit) before the answer so the still-writing
+//!   client receives the 413 rather than a reset connection. The DEMO wire
+//!   cap (the outer `RequestBodyLimitLayer`, `demo.max_bytes`) on a chunked
+//!   body answers the SAME named 413 (the demo cap's MB) — round 2 — while
+//!   any other body-stream failure is a 400 "the request body could not be
+//!   read", never a parse error over a partial buffer.
 //! - `401` without the session bearer; `403` without `jobs::use` (the
 //!   gated-route proof, as everywhere).
 //!
@@ -62,11 +71,12 @@ use aide::axum::routing::{delete_with, get_with, post_with, put_with};
 use aide::axum::ApiRouter;
 use aide::transform::TransformOperation;
 use aide::OperationInput;
+use axum::body::Body;
 use axum::extract::{FromRequest, Path as AxumPath, Query};
 use axum::http::{HeaderMap, header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::{Extension, Json};
-use futures_util::stream::Stream;
+use futures_util::stream::{Stream, StreamExt};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use sqlx::SqlitePool;
@@ -85,6 +95,7 @@ use super::types::{
     TxrRunEvent, TxrRunListQuery, TxrRunListResponse, TxrRunLogsResponse, TxrRunMethodFrame,
     TxrRunOutcome, TxrRunPredictionFrame, TxrRunStatus, TxrRunStatusFrame, TxrRunSummary, TxrTask,
 };
+use super::RUN_BODY_LIMIT_BYTES;
 
 /// The module-held state the routes need beyond the framework's pool
 /// extension (the `sync` module's layered-resolver precedent): the per-run
@@ -96,6 +107,11 @@ pub struct TxrRouteState {
     pub runtime: std::sync::Arc<RunRuntime>,
     pub env: std::sync::Arc<dyn orchestrator::EnvProvider>,
     pub executor: std::sync::Arc<dyn orchestrator::MethodExecutor>,
+    /// The run create + marker-ranking request body cap, in bytes (the
+    /// app-side `runs.max_body_bytes` knob; [`RUN_BODY_LIMIT_BYTES`] by
+    /// default). Read by [`BodyJson`] from the request extensions so the two
+    /// run-body endpoints answer the named 413 over it.
+    pub run_body_limit: usize,
 }
 
 /// The 17 registered endpoints (the inventory IS the registration surface:
@@ -216,6 +232,11 @@ impl TxrRoute {
 /// [`super::ExecutionEngineModule::register_routes`] under the framework's
 /// `/api` prefix; no root catch-all).
 pub fn txr_routes(state: TxrRouteState) -> ApiRouter {
+    // No route-level body limit here (bug-run-request-size): `BodyJson` reads
+    // the body itself, so a `DefaultBodyLimit` layer would be dead — the cap
+    // is enforced only inside the extractor through `RUN_LIMITED` +
+    // `TxrRouteState.run_body_limit` (the run create + marker-ranking routes)
+    // or the 2 MiB default (the small at-a-time / analysis-config bodies).
     let mut router = ApiRouter::new();
     for route in TxrRoute::ALL {
         let method_router = match route {
@@ -257,6 +278,13 @@ pub fn txr_routes(state: TxrRouteState) -> ApiRouter {
 /// The named parse-error code of one POST/PUT endpoint.
 pub trait BodyErrorCode {
     const CODE: &'static str;
+    /// Whether THIS endpoint is the run-body surface (bug-run-request-size):
+    /// `POST /api/txr/runs` + `POST /api/txr/runs/marker-ranking` carry the
+    /// PARSED TABLES, so an over-limit body gets the named `413 RUN_TOO_LARGE`
+    /// answer (the app config's `runs.max_body_bytes`). The small at-a-time /
+    /// analysis-config bodies keep the framework default limit + the generic
+    /// rejection.
+    const RUN_LIMITED: bool = false;
 }
 
 pub enum CreateBodyCode {}
@@ -266,6 +294,7 @@ pub enum MarkerRankingBodyCode {}
 
 impl BodyErrorCode for CreateBodyCode {
     const CODE: &'static str = "INVALID_MODE";
+    const RUN_LIMITED: bool = true;
 }
 
 impl BodyErrorCode for AtATimeBodyCode {
@@ -278,6 +307,7 @@ impl BodyErrorCode for ConfigBodyCode {
 
 impl BodyErrorCode for MarkerRankingBodyCode {
     const CODE: &'static str = "INVALID_BODY";
+    const RUN_LIMITED: bool = true;
 }
 
 #[derive(Debug)]
@@ -308,28 +338,286 @@ fn reject(status: StatusCode, body_text: String, code: &'static str) -> (StatusC
     (status, AppError::new(status, code, message))
 }
 
+/// The axum body-buffer failure text a `LengthLimitError` surfaces as (the
+/// `FailedToBufferBody` Display — what the old `Json` extractor rejection
+/// produced; the run-body surface never emits it anymore, the small body
+/// endpoints keep it byte-for-byte).
+const LENGTH_LIMIT_BODY_TEXT: &str = "Failed to buffer the request body: length limit exceeded";
+
+/// The drain bound multiplier (bug-run-request-size): an over-limit body is
+/// read + discarded so the still-writing client receives the 413 (never a
+/// connection reset), but never more than 4x the limit — an endless body
+/// cannot pin the connection forever.
+const RUN_BODY_DRAIN_FACTOR: usize = 4;
+
+/// The extractor default body limit for the NON-run-body endpoints (the
+/// at-a-time + analysis-config bodies are tiny) — axum-core's built-in
+/// `DEFAULT_LIMIT` (2 MiB), kept so those routes' posture is unchanged.
+const DEFAULT_EXTRACTOR_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
+/// The named 413 for the run-body surface (bug-run-request-size): code
+/// `RUN_TOO_LARGE`, the MB derived from the effective limit (the default
+/// yields "over 256 MB"). `limit` is the run-body cap in bytes.
+fn run_too_large(limit: usize) -> (StatusCode, AppError) {
+    let mb = limit / (1024 * 1024);
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        AppError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "RUN_TOO_LARGE",
+            format!(
+                "The run is too large to start: its tables are over {mb} MB. \
+                 Remove patients or markers you do not need, or split the file."
+            ),
+        ),
+    )
+}
+
+/// The JSON content-type rule (axum's [`axum::Json`] rule, replicated here
+/// because the body is read by hand): `application/json` and the
+/// `application/*+json` structured-syntax family, with or without parameters.
+/// The type and subtype compare CASE-INSENSITIVELY ([`str::eq_ignore_ascii_case`])
+/// — exactly what axum's `mime` parse normalizes (`Application/JSON` is the
+/// same media type as `application/json`).
+fn json_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let mime = value.split(';').next().unwrap_or(value).trim();
+    let Some((t, rest)) = mime.split_once('/') else {
+        return false;
+    };
+    t.eq_ignore_ascii_case("application")
+        && (rest.eq_ignore_ascii_case("json") || rest.to_ascii_lowercase().ends_with("+json"))
+}
+
+/// The outcome of [`read_body_limited`] (bug-run-request-size round 2): the
+/// two limit states plus the THIRD state. The old `Err(_) => break` arm
+/// collapsed a stream failure into `(false, partial)`, so a body the demo
+/// wire cap cut (the outer `RequestBodyLimitLayer` fails a chunked body over
+/// `demo.max_bytes`) — or a client abort — became a misleading 400 parse
+/// error over a partial buffer.
+enum BodyRead {
+    /// The body stayed under `limit`: the buffered bytes.
+    Under(Vec<u8>),
+    /// The body grew past `limit` (the remainder was discarded up to the
+    /// drain bound — the over answer already stands).
+    Over,
+    /// The body stream FAILED before a limit decision (the wire-level cap in
+    /// demo mode, or a client that gave up): the read never completed, so
+    /// the buffered bytes are never meaningful.
+    ReadFailed(axum::Error),
+}
+
+/// Read (and, past the limit, discard) one request body.
+///
+/// `Under` holds the body ONLY when it stayed under `limit`; `Over` is
+/// reported when the body grew past `limit` — the remaining frames keep being
+/// polled (discarded) so the client's write completes and can read the
+/// answer, stopping after at most `limit + drain_bound` bytes total. A
+/// transport error before a limit decision is `ReadFailed` (with the error),
+/// never a "fit" result over a partial buffer.
+async fn read_body_limited(
+    body: Body,
+    limit: usize,
+    drain_bound: usize,
+) -> BodyRead {
+    let mut stream = body.into_data_stream();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut total = 0usize;
+    let mut over = false;
+    let stop_at = limit.saturating_add(drain_bound);
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(data) => {
+                total = total.saturating_add(data.len());
+                if !over {
+                    if total > limit {
+                        // The body is over the limit: stop buffering (never
+                        // hold an unbounded body) and keep discarding.
+                        over = true;
+                    } else {
+                        bytes.extend_from_slice(&data);
+                    }
+                }
+            }
+            Err(err) => {
+                // The transport failed (the demo wire cap, a peer that gave
+                // up): if the body already grew past the limit the over
+                // answer stands; otherwise the read never completed.
+                if over {
+                    break;
+                }
+                return BodyRead::ReadFailed(err);
+            }
+        }
+        if over && total >= stop_at {
+            // The drain bound is hit: answer now (a body past this point is an
+            // endless/hostile stream; the client may still be writing and the
+            // connection is closed after the answer — the bound's trade).
+            break;
+        }
+    }
+    if over {
+        BodyRead::Over
+    } else {
+        BodyRead::Under(bytes)
+    }
+}
+
+/// Whether a body-stream failure is the WIRE-LEVEL body cap: demo mode's
+/// `RequestBodyLimitLayer` (tower-http) wraps every body in
+/// `http_body_util::Limited`, which fails the stream with
+/// `http_body_util::LengthLimitError` (its `Display` is "length limit
+/// exceeded"); the `axum::Error` nests it as the boxed source, so the
+/// downcast goes through [`axum::Error::into_inner`].
+fn is_length_limit_error(err: axum::Error) -> bool {
+    err.into_inner()
+        .downcast_ref::<http_body_util::LengthLimitError>()
+        .is_some()
+}
+
+/// The body cap to NAME when the wire-level limit cut the body before the
+/// extractor's own limit could: the DEMO cap when demo mode is on (the wire
+/// layer is the demo `RequestBodyLimitLayer` — the truthful message is the
+/// demo cap, not the run-body cap), else the extractor's effective limit.
+/// Desktop boot installs an `enabled: false` state, so the check is the
+/// enabled predicate, not mere state presence.
+fn wire_cap_used(route_limit: usize) -> usize {
+    match crate::modules::demo::state() {
+        Some(state) if state.enabled => state.max_bytes as usize,
+        _ => route_limit,
+    }
+}
+
+/// Discard (up to `bound` bytes) a body that is ALREADY known to be over the
+/// limit (the Content-Length arm): the client keeps sending while the answer
+/// is produced; reading the bytes makes the connection reusable AND lets the
+/// client actually receive the 413.
+async fn discard_body(body: Body, bound: usize) {
+    let _ = read_body_limited(body, 0, bound).await;
+}
+
 impl<S, T, C> FromRequest<S> for BodyJson<T, C>
 where
     S: Send + Sync,
     T: DeserializeOwned,
     C: BodyErrorCode,
-    axum::Json<T>: FromRequest<S, Rejection = axum::extract::rejection::JsonRejection>,
 {
     type Rejection = (StatusCode, AppError);
 
-    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
-        let axum::Json(value) =
-            axum::Json::<T>::from_request(req, state)
-                .await
-                .map_err(|rejection| {
-                    let status = rejection.status();
-                    let text = rejection.body_text();
-                    reject(status, text, C::CODE)
-                })?;
-        Ok(BodyJson {
-            value,
-            _code: PhantomData,
-        })
+    async fn from_request(req: axum::extract::Request, _state: &S) -> Result<Self, Self::Rejection> {
+        if !json_content_type(req.headers()) {
+            return Err(reject(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected request with `Content-Type: application/json`".to_string(),
+                C::CODE,
+            ));
+        }
+
+        // The effective limit: the route state's run-body cap for the run
+        // surface (the app config knob; the declared default stands when the
+        // state is absent — a unit test mounting the extractor alone), the
+        // 2 MiB default for the small bodies.
+        let limit = if C::RUN_LIMITED {
+            req.extensions()
+                .get::<TxrRouteState>()
+                .map(|s| s.run_body_limit)
+                .unwrap_or(RUN_BODY_LIMIT_BYTES)
+        } else {
+            DEFAULT_EXTRACTOR_BODY_LIMIT_BYTES
+        };
+        let drain_bound = limit.saturating_mul(RUN_BODY_DRAIN_FACTOR);
+
+        // A Content-Length over the limit is refused BEFORE parsing. The body
+        // is read + discarded up to the drain bound first, so the client
+        // finishes writing and receives the 413 (the broken pipe was: the
+        // limit rejection answered before the body was read, the server
+        // dropped the connection, and the still-writing client got the reset).
+        if let Some(content_length) = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if content_length > limit {
+                discard_body(req.into_body(), drain_bound).await;
+                return if C::RUN_LIMITED {
+                    Err(run_too_large(limit))
+                } else {
+                    Err(reject(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        LENGTH_LIMIT_BODY_TEXT.to_string(),
+                        C::CODE,
+                    ))
+                };
+            }
+        }
+
+        // Buffer with the same limit (a body WITHOUT Content-Length — or one
+        // that lies — that grows over the limit gets the SAME answer, after
+        // discarding the remainder up to the bound).
+        match read_body_limited(req.into_body(), limit, drain_bound).await {
+            BodyRead::Over => {
+                return if C::RUN_LIMITED {
+                    Err(run_too_large(limit))
+                } else {
+                    Err(reject(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        LENGTH_LIMIT_BODY_TEXT.to_string(),
+                        C::CODE,
+                    ))
+                };
+            }
+            BodyRead::ReadFailed(err) => {
+                // The stream failed while reading (round 2). The DEMO wire cap
+                // (the outer `RequestBodyLimitLayer`, `http_body_util::Limited`)
+                // is the ONE length-limit failure: the run-body routes answer
+                // the named 413 with the DEMO cap's MB (the wire layer that
+                // actually cut the body), the small routes keep the old
+                // length-limit rejection.
+                if is_length_limit_error(err) {
+                    return if C::RUN_LIMITED {
+                        Err(run_too_large(wire_cap_used(limit)))
+                    } else {
+                        Err(reject(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            LENGTH_LIMIT_BODY_TEXT.to_string(),
+                            C::CODE,
+                        ))
+                    };
+                }
+                // Any other transport failure (a client abort): the endpoint's
+                // code with the plain read-failure message — never a 400 parse
+                // error over a partial buffer.
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    AppError::new(
+                        StatusCode::BAD_REQUEST,
+                        C::CODE,
+                        "the request body could not be read".to_string(),
+                    ),
+                ));
+            }
+            BodyRead::Under(bytes) => {
+                // The typed-parse rejection stays the endpoint's named 400 (422
+                // from the wrapped `Json` is remapped by `reject`), exactly as
+                // before.
+                let axum::Json(value) =
+                    axum::Json::<T>::from_bytes(&bytes).map_err(|rejection| {
+                        let status = rejection.status();
+                        let text = rejection.body_text();
+                        reject(status, text, C::CODE)
+                    })?;
+                Ok(BodyJson {
+                    value,
+                    _code: PhantomData,
+                })
+            }
+        }
     }
 }
 
@@ -1976,5 +2264,230 @@ mod tests {
         let csv = predictions_csv_text(&patients, &methods);
         assert_eq!(csv, "patient_id,m-old,notes\nP1,0.400000,\n");
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    // ── bug-run-request-size: the run-body limit ────────────────────────────
+
+    /// The named 413 derives "256 MB" from [`RUN_BODY_LIMIT_BYTES`] (the Unit
+    /// leg the plan asks for: the message text from the constant).
+    #[test]
+    fn run_too_large_message_derives_from_the_constant() {
+        let (status, err) = run_too_large(RUN_BODY_LIMIT_BYTES);
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.error_code(), "RUN_TOO_LARGE");
+        assert_eq!(err.status_code(), 413);
+        let mb = RUN_BODY_LIMIT_BYTES / (1024 * 1024);
+        assert_eq!(mb, 256);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "The run is too large to start: its tables are over {mb} MB. \
+                 Remove patients or markers you do not need, or split the file."
+            )
+        );
+        // A lowered limit (the test seam) derives its own MB from THAT limit.
+        let (_, lowered) = run_too_large(1024 * 1024);
+        assert!(lowered.to_string().contains("over 1 MB"));
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_buffers_a_body_under_the_limit() {
+        let body = Body::from(vec![1u8; 512]);
+        let BodyRead::Under(bytes) = read_body_limited(body, 1024, 4096).await else {
+            panic!("an under-limit body must be Under");
+        };
+        assert_eq!(bytes.len(), 512);
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_marks_a_body_over_the_limit_and_keeps_draining() {
+        // 2 KiB body over a 1 KiB limit: the reader must NOT buffer it and
+        // must still consume the whole body (the drain) — reading every frame
+        // to EOF is what lets the writing client receive the 413.
+        let body = Body::from(vec![7u8; 2048]);
+        let BodyRead::Over = read_body_limited(body, 1024, 8192).await else {
+            panic!("an over-limit body must be Over");
+        };
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_honors_the_drain_bound() {
+        // A body far past the drain bound: the reader stops after
+        // limit + drain_bound bytes (never reads an endless body forever).
+        let body = Body::from(vec![7u8; 1024 * 1024]);
+        let started = std::time::Instant::now();
+        let BodyRead::Over = read_body_limited(body, 1024, 4096).await else {
+            panic!("a body past the drain bound must be Over");
+        };
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the drain bound stops the read"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_reports_a_stream_failure_as_read_failed() {
+        // Round 2: a body-stream failure is the THIRD state — never a partial
+        // `Under` that the caller would parse into a misleading 400 (the old
+        // `Err(_) => break` arm produced exactly that).
+        #[derive(Debug)]
+        struct TransportFailure;
+        impl std::fmt::Display for TransportFailure {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "transport failure")
+            }
+        }
+        impl std::error::Error for TransportFailure {}
+
+        let stream = futures_util::stream::iter(vec![
+            Ok::<axum::body::Bytes, TransportFailure>(axum::body::Bytes::from_static(b"abc")),
+            Err(TransportFailure),
+        ]);
+        let body = Body::from_stream(stream);
+        let BodyRead::ReadFailed(_err) = read_body_limited(body, 1024, 4096).await else {
+            panic!("a failed stream must be ReadFailed, never a fit/over result");
+        };
+    }
+
+    /// A stream failure whose error is NOT the length-limit: the extractor
+    /// answers 400 with the route's code and "the request body could not be
+    /// read" — never a 400 parse error over a partial buffer.
+    #[tokio::test]
+    async fn body_json_answers_400_on_an_unknown_stream_failure() {
+        #[derive(Debug)]
+        struct Abort;
+        impl std::fmt::Display for Abort {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "client aborted")
+            }
+        }
+        impl std::error::Error for Abort {}
+
+        let stream = futures_util::stream::iter(vec![
+            Ok::<axum::body::Bytes, Abort>(axum::body::Bytes::from_static(b"{}")),
+            Err(Abort),
+        ]);
+        let req = axum::extract::Request::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let result =
+            <BodyJson<CreateRunRequest, CreateBodyCode> as FromRequest<()>>::from_request(req, &())
+                .await;
+        let (status, err) = match result {
+            Ok(_) => panic!("the stream failure must reject"),
+            Err(rejection) => rejection,
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.error_code(), "INVALID_MODE");
+        assert_eq!(
+            err.to_string(),
+            "the request body could not be read",
+            "a stream failure is the read-failure 400, never a parse error"
+        );
+    }
+
+    /// The demo wire cap (the outer `RequestBodyLimitLayer` =
+    /// `http_body_util::Limited`) fails a chunked body over its cap with
+    /// `LengthLimitError`: the run-body surface answers the named 413
+    /// `RUN_TOO_LARGE` (the demo cap's MB when demo state is installed, the
+    /// effective limit otherwise), never the old misleading 400.
+    #[tokio::test]
+    async fn body_json_answers_run_too_large_on_a_length_limit_stream_failure() {
+        // The SAME wrapper the demo layer installs (`http_body_util::Limited`)
+        // with a tiny cap — the test seam instead of a real demo server.
+        let body = Body::new(http_body_util::Limited::new(
+            Body::from(vec![b'x'; 4096]),
+            1024,
+        ));
+        let req = axum::extract::Request::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+        let result =
+            <BodyJson<CreateRunRequest, CreateBodyCode> as FromRequest<()>>::from_request(req, &())
+                .await;
+        let (status, err) = match result {
+            Ok(_) => panic!("the length-limit failure must reject"),
+            Err(rejection) => rejection,
+        };
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.error_code(), "RUN_TOO_LARGE");
+        // No demo state in unit tests: the effective route limit is named.
+        let mb = RUN_BODY_LIMIT_BYTES / (1024 * 1024);
+        assert!(
+            err.to_string().contains(&format!("over {mb} MB")),
+            "message: {}",
+            err.to_string()
+        );
+        assert!(
+            !err.to_string().contains("could not be read"),
+            "a length-limit stream failure is the named 413, never a read error"
+        );
+    }
+
+    /// The SMALL body endpoints keep the OLD length-limit rejection when the
+    /// wire cap cuts their body (a demo cap below their 2 MiB default): the
+    /// generic 413 with the route's code — never RUN_TOO_LARGE.
+    #[tokio::test]
+    async fn body_json_answers_the_old_length_limit_rejection_for_small_routes() {
+        let body = Body::new(http_body_util::Limited::new(
+            Body::from(vec![b'x'; 4096]),
+            1024,
+        ));
+        let req = axum::extract::Request::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+        let result = <BodyJson<TxrAppConfig, ConfigBodyCode> as FromRequest<()>>::from_request(
+            req,
+            &(),
+        )
+        .await;
+        let (status, err) = match result {
+            Ok(_) => panic!("the length-limit failure must reject"),
+            Err(rejection) => rejection,
+        };
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.error_code(), "INVALID_BODY");
+        assert!(
+            err.to_string().contains("Failed to buffer the request body: length limit exceeded"),
+            "the small routes keep the old rejection bytes: {}",
+            err.to_string()
+        );
+    }
+
+    #[test]
+    fn json_content_type_accepts_the_json_family_only() {
+        let header = |value: &str| {
+            let mut m = HeaderMap::new();
+            m.insert(header::CONTENT_TYPE, value.parse().unwrap());
+            m
+        };
+        assert!(json_content_type(&header("application/json")));
+        assert!(json_content_type(&header("application/json; charset=utf-8")));
+        assert!(json_content_type(&header("application/cloudevents+json")));
+        assert!(!json_content_type(&header("text/json")));
+        assert!(!json_content_type(&header("text/plain")));
+        assert!(!json_content_type(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn json_content_type_compares_type_and_subtype_case_insensitively() {
+        // `Application/JSON` is the SAME media type as `application/json`
+        // (RFC 6838; axum's `mime` parse normalizes the case) — a browser or
+        // a hand-rolled client may send either spelling.
+        let header = |value: &str| {
+            let mut m = HeaderMap::new();
+            m.insert(header::CONTENT_TYPE, value.parse().unwrap());
+            m
+        };
+        assert!(json_content_type(&header("Application/JSON")));
+        assert!(json_content_type(&header("application/JSON; charset=utf-8")));
+        assert!(json_content_type(&header("APPLICATION/json")));
+        // The structured-syntax family suffix is case-insensitive too.
+        assert!(json_content_type(&header("application/Cloudevents+JSON")));
+        // A non-application type with a JSON-looking subtype is still refused.
+        assert!(!json_content_type(&header("text/JSON")));
     }
 }
