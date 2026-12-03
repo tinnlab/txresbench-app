@@ -1556,38 +1556,74 @@ impl StackMethodExecutor {
         // predict params' `outcomes`; a predict-only reuse carries the empty
         // list (the schema allows it — the predict call has no training data).
         let reuse_train = ctx.train.clone();
+        // A cohort whose own train call cannot fit ANY outcome — the two
+        // "cannot fit a conversion" causes, `BUNDLE_NO_LEARNABLE_OUTCOME`
+        // (fewer than [`bundle::MIN_TRAINING_PATIENTS`] eligible patients for
+        // every outcome) and `BUNDLE_NO_TRAINING_PATIENT` (not one eligible
+        // row at all: the outcome columns are present but EMPTY, every event
+        // is on or before the decision day, or no patient meets `min_draws`)
+        // — is NOT a refusal in a reuse run anymore: it IS condition (a) of
+        // the "cannot fit a conversion" fallback, and the run keeps the
+        // model's SAVED conversion, exactly like a predict-only reuse.
+        // Marked here so the cohort stage below is skipped entirely — no
+        // cohort call, no rebuild — and the call's outcomes list stays the
+        // predict-only empty one. A NATIVE-probability model is exempt: its
+        // shown column is its own (there is no conversion to fit), so such a
+        // cohort SUCCEEDS as a native-probability run — the fallback below is
+        // only consulted for a non-native shown column, and the model keeps
+        // its learned outcomes list.
+        let mut cohort_cannot_fit = false;
         let reuse_outcomes: Vec<String> = match &reuse_train {
             Some(t) => {
                 match bundle::train_bundle_with_markers(t, settings, ctx.min_draws, &selection) {
                     Ok(b) => b.outcomes,
+                    Err(bundle::BundleError::NoLearnableOutcome { .. })
+                    | Err(bundle::BundleError::NoTrainingPatient { .. }) => {
+                        cohort_cannot_fit = true;
+                        Vec::new()
+                    }
                     Err(e) => return Ok(failed_outcome(bundle_failure(&e))),
                 }
             }
             None => Vec::new(),
         };
-        let params = params_value(settings, &reuse_outcomes, &selection.mains());
 
         // The data-carrying reuse's cohort side — the run's own patients as
         // a train call's FIRST bundles with no predict file
         // ([`method_bundles`]) — and its cross-check, built HERE, BEFORE any
         // container call. The order chosen (brief 4): the whole cohort stage
-        // is bundle-stage, so a data-carrying reuse that cannot cross-check
-        // its conversion is refused with ZERO calls — the predict-surface
-        // call below is skipped too (a refusal ends the method either way,
-        // and a bundle refusal never reaches the sandbox: the train path's
-        // rule). The cost of moving the check first is only that the main
-        // call may not have run when the cohort refuses; nothing it would
-        // have produced is shown either way.
+        // is bundle-stage, so a data-carrying reuse whose cohort cannot
+        // cross-check is decided with ZERO extra calls — the predict-surface
+        // call below still runs (the fallback shows it, never a cohort
+        // call's rows), and a genuine bundle refusal ends the method before
+        // anything reaches the sandbox (the train path's rule).
         //
-        // Two refusals share this point: the cohort's own bundle refusal
-        // ([`method_bundles`], e.g. a test patient with no covariate row)
-        // and the too-small-cohort one ([`cohort_folds`], the train path's
-        // rule: some fold's training part has fewer than
-        // [`bundle::MIN_TRAINING_PATIENTS`] known labels or fewer than 2 of
-        // either class). A native-probability model is never refused by this
-        // (its shown column is its own — there is no conversion to
-        // cross-check), and a predict-only reuse has no cohort at all (the
-        // saved-conversion path below).
+        // THIS stage is the ONE decision point for the conversion: its result
+        // is `Some` (bundles + folds — the conversion is re-fitted on the
+        // run's own outcomes, `recalibrated`) or `None` (no cohort
+        // conversion — exactly the predict-only arm: the saved model's own
+        // conversion, `converted`, or no chances). `None` is the state of a
+        // predict-only reuse (no cohort at all) and of a native-probability
+        // model (its shown column is its own — there is no conversion to
+        // cross-check), and ALSO the state the cohort's "cannot fit a
+        // conversion" causes below map to; every other bundling error still
+        // fails the method.
+        //
+        // The cohort causes that DO fall back: the cohort's own train
+        // bundle "cannot fit" refusals — condition (a):
+        // [`BundleError::NoLearnableOutcome`] /
+        // [`BundleError::NoTrainingPatient`], handled at BOTH bundle
+        // constructions (the first-stage mark above saves the rebuild when
+        // the same selection is used, and the two
+        // [`method_bundles`]/[`method_bundles_with_selection`] calls here
+        // re-derive the marker set from the train file, so the same cause can
+        // surface even when the first stage succeeded) — and the
+        // too-small-cohort one `BUNDLE_CROSSCHECK_TOO_SMALL` (condition (b),
+        // matched on the variant here: some fold's training part has fewer
+        // than [`bundle::MIN_TRAINING_PATIENTS`] known labels or fewer than 2
+        // of either class — the all-censored and one-class files land here,
+        // as does a cohort with no known label at all). A different bundle
+        // refusal (e.g. a test patient with no covariate row) still fails.
         let cohort_crosscheck: Option<(MethodBundles, Vec<usize>)> = match (
             &reuse_train,
             super::predictions::own_probability(
@@ -1596,7 +1632,8 @@ impl StackMethodExecutor {
                 outcome_spec.horizon,
             ),
         ) {
-            (Some(train), false) => {
+            (Some(_), false) if cohort_cannot_fit => None,
+            (Some(train), false) => 'cohort_bundles: {
                 // The cohort's marker set, train bundle and test bundle over
                 // the cohort itself are exactly a train call's first bundles
                 // with no predict file ([`method_bundles`]) — and exactly the
@@ -1605,6 +1642,12 @@ impl StackMethodExecutor {
                 // HAS recorded features and has no fixed list; otherwise this
                 // is [`method_bundles`] exactly as before (the count rule over
                 // the run's training side), never the predict side's selection.
+                // Both variants can still refuse with the "cannot fit" causes
+                // condition (a) names — the marker set is re-derived from the
+                // TRAIN file here (or the test bundle rebuilt over the
+                // cohort), so such a cohort yields `None` for the WHOLE
+                // cross-check (the fallback: no cohort call, no refit);
+                // every other bundle error still fails the method.
                 let bundles = if recorded_selection {
                     match method_bundles_with_selection(
                         train,
@@ -1614,22 +1657,47 @@ impl StackMethodExecutor {
                         &selection,
                     ) {
                         Ok(b) => b,
+                        Err(e) if is_cohort_cannot_fit(&e) => break 'cohort_bundles None,
                         Err(e) => return Ok(failed_outcome(bundle_failure(&e))),
                     }
                 } else {
                     match method_bundles(train, None, facts, settings, ctx.min_draws) {
                         Ok(b) => b,
+                        Err(e) if is_cohort_cannot_fit(&e) => break 'cohort_bundles None,
                         Err(e) => return Ok(failed_outcome(bundle_failure(&e))),
                     }
                 };
                 let needs = needs_list(facts, &bundles.train.outcomes, settings);
                 match cohort_folds(&bundles.train, &needs, &outcome_spec, settings) {
                     Ok(folds) => Some((bundles, folds)),
+                    Err(bundle::BundleError::CrossCheckTooSmall { .. }) => None,
                     Err(e) => return Ok(failed_outcome(bundle_failure(&e))),
                 }
             }
             _ => None,
         };
+
+        // The fallback state is the predict-only arm's, including the call's
+        // outcomes list: a reuse whose cohort cannot fit a conversion
+        // predicts like a reuse without one. A native-probability model is
+        // NOT in this arm — its shown column is its own (there is no
+        // conversion to fit), so it keeps its learned outcomes list and
+        // SUCCEEDS as a native-probability run even when the cohort cannot
+        // fit anything; the condition below singles out only the non-native
+        // shown column.
+        let reuse_outcomes: Vec<String> = if reuse_train.is_some()
+            && !super::predictions::own_probability(
+                &facts.own_outputs,
+                outcome_spec.outcome,
+                outcome_spec.horizon,
+            )
+            && cohort_crosscheck.is_none()
+        {
+            Vec::new()
+        } else {
+            reuse_outcomes
+        };
+        let params = params_value(settings, &reuse_outcomes, &selection.mains());
 
         let bundle_dir = ctx.run_dir.join("bundles").join(&method_id);
         let outputs_dir = ctx.run_dir.join("output").join(&method_id);
@@ -1702,169 +1770,202 @@ impl StackMethodExecutor {
 
         // The order (the package's `predict()` plus the app's cohort refit):
         // 1. a native probability column is served as it is;
-        // 2. a reuse run that carries its own patients' outcomes refits the
-        //    conversion on that cohort (`recalibrated`) — the refit wins over
-        //    the saved model's map;
-        // 3. a predict-only reuse applies the conversion the saved model
-        //    carries from its training run for this run's (outcome, horizon)
-        //    (`converted`, the package's `probability_source`); without a
-        //    matching map the column has no chances and each note says why.
-        let (prob_source, rows, applied) = if score.native_column.is_some() {
-            (TxrProbSource::Native, score.rows, None)
-        } else if reuse_train.is_some() {
-            // A data-carrying reuse run: the conversion is re-fitted from the
-            // model's scores over the run's own cohort (the honest
-            // training-side band). The cohort's marker set, train bundle and
-            // test bundle over the cohort itself are exactly a train call's
-            // first bundles with no predict file ([`method_bundles`]) — they
-            // were built BEFORE the first call, by the cohort cross-check
-            // above (the check that gates this branch: a non-native shown
-            // column is exactly what it checked).
-            let crosscheck = cohort_crosscheck
-                .as_ref()
-                .expect("the data-carrying conversion branch always built the cohort cross-check");
-            let MethodBundles {
-                train: train_bundle,
-                test: cohort_test,
-                ..
-            } = &crosscheck.0;
-            let folds = &crosscheck.1;
-            let cohort_score = self
-                .predict_call(
-                    ctx,
-                    facts,
-                    settings,
-                    timeout_secs,
-                    &method_id,
-                    spec,
-                    &outcome_spec,
-                    &train_bundle.outcomes,
-                    &train_bundle.params,
-                    (!facts.saves_model).then_some(train_bundle),
-                    cohort_test,
-                    Some((&asset.tree_sha256, Path::new(&asset.host_dir))),
-                    None,
-                    &bundle_dir,
-                    &outputs_dir,
-                    &mut duration_ms,
-                )
-                .await?;
-            let Some(cohort_score) = cohort_score else {
-                return Ok(aborted_outcome());
-            };
-            let map = score_map_for(&[cohort_score.table], spec, &outcome_spec.outcome);
-            // The conversion is fitted on the cohort, but APPLIED to the
-            // predict-surface rows (`score` above — the patients the board
-            // scored); the cohort table was only the map's training side.
-            let predict_rows = score.rows;
-            // The cohort patient's row is its OWN cohort-predict value (the
-            // model's score over the cohort — the number the conversion band
-            // was fitted on), stitched over the predict-surface row so the
-            // shown chance is conversion_k applied to the score the band
-            // actually saw; a patient the cohort never saw keeps the
-            // predict-surface row and the full conversion.
-            let checked_by_patient: std::collections::BTreeMap<
-                String,
-                super::predictions::PredictionRow,
-            > = cohort_score
-                .rows
-                .iter()
-                .map(|row| (row.patient_id.clone(), row.clone()))
-                .collect();
-            let fold_of: std::collections::BTreeMap<String, usize> = train_bundle
-                .patient_ids
-                .iter()
-                .zip(folds)
-                .map(|(id, k)| (id.clone(), *k))
-                .collect();
-            let outcomes_csv = bundle::parse_csv(
-                &train_bundle
-                    .files
+        // 2. a reuse run whose cohort's outcomes CAN fit a conversion refits
+        //    the conversion on that cohort (`recalibrated`) — the refit wins
+        //    over the saved model's map;
+        // 3. a predict-only reuse — and the FALLBACK, a reuse run whose
+        //    cohort cannot fit a conversion (the three conditions mapped to
+        //    "no cohort conversion" here) — applies the conversion the saved
+        //    model carries from its training run for this run's (outcome,
+        //    horizon) (`converted`, the package's `probability_source`);
+        //    without a matching map the column has no chances and each note
+        //    says why.
+        let (prob_source, rows, applied) = 'conversion: {
+            if score.native_column.is_some() {
+                break 'conversion (TxrProbSource::Native, score.rows, None);
+            }
+            if let Some(crosscheck) = cohort_crosscheck.as_ref() {
+                // A data-carrying reuse run whose cohort fits a conversion:
+                // re-fitted from the model's scores over the run's own cohort
+                // (the honest training-side band). The cohort's marker set,
+                // train bundle and test bundle over the cohort itself are
+                // exactly a train call's first bundles with no predict file
+                // ([`method_bundles`]) — they were built BEFORE the first
+                // call, by the cohort cross-check above (the ONE decision
+                // point that gates this branch: a non-native shown column is
+                // exactly what it checked).
+                let MethodBundles {
+                    train: train_bundle,
+                    test: cohort_test,
+                    ..
+                } = &crosscheck.0;
+                let folds = &crosscheck.1;
+                let cohort_score = self
+                    .predict_call(
+                        ctx,
+                        facts,
+                        settings,
+                        timeout_secs,
+                        &method_id,
+                        spec,
+                        &outcome_spec,
+                        &train_bundle.outcomes,
+                        &train_bundle.params,
+                        (!facts.saves_model).then_some(train_bundle),
+                        cohort_test,
+                        Some((&asset.tree_sha256, Path::new(&asset.host_dir))),
+                        None,
+                        &bundle_dir,
+                        &outputs_dir,
+                        &mut duration_ms,
+                    )
+                    .await?;
+                let Some(cohort_score) = cohort_score else {
+                    return Ok(aborted_outcome());
+                };
+                let map = score_map_for(&[cohort_score.table], spec, &outcome_spec.outcome);
+                // The conversion is fitted on the cohort, but APPLIED to the
+                // predict-surface rows (`score` above — the patients the board
+                // scored); the cohort table was only the map's training side.
+                let predict_rows = score.rows;
+                // The cohort patient's row is its OWN cohort-predict value (the
+                // model's score over the cohort — the number the conversion band
+                // was fitted on), stitched over the predict-surface row so the
+                // shown chance is conversion_k applied to the score the band
+                // actually saw; a patient the cohort never saw keeps the
+                // predict-surface row and the full conversion.
+                let checked_by_patient: std::collections::BTreeMap<
+                    String,
+                    super::predictions::PredictionRow,
+                > = cohort_score
+                    .rows
                     .iter()
-                    .find(|f| f.name == "outcomes.csv")
-                    .map(|f| f.csv.clone())
-                    .unwrap_or_default(),
-            )
-            .unwrap_or_else(|_| bundle::CsvTable::empty());
-            match super::predictions::fit_recalibration(
-                spec,
-                &outcomes_csv,
-                &map,
-                outcome_spec.outcome,
-                outcome_spec.horizon,
-            ) {
-                Ok(c) => {
-                    // The shown column's PER-FOLD conversions (brief 3's
-                    // fixed-rule cross-fit, no extra method runs): fold k's
-                    // conversion is fitted on the OTHER folds' cohort scores
-                    // and outcomes ONLY — a cohort patient's shown chance
-                    // never used its own score, and a change to fold k's
-                    // follow-up times never moves its weights (F4). The FULL
-                    // conversion above stays the run's record
-                    // (conversions.json) exactly as today.
-                    let mut fold_conversions: Vec<super::predictions::Conversion> = Vec::new();
-                    for k in 0..super::predictions::CROSS_FIT_FOLDS {
-                        let other_ids: std::collections::BTreeSet<String> = fold_of
-                            .iter()
-                            .filter(|(_, kk)| **kk != k)
-                            .map(|(id, _)| id.clone())
-                            .collect();
-                        let fold_outcomes =
-                            super::predictions::outcomes_for_patients(&outcomes_csv, &other_ids);
-                        let other_folds: std::collections::BTreeMap<String, Option<f64>> = map
-                            .iter()
-                            .filter(|(id, _)| fold_of.get(id.as_str()).copied() != Some(k))
-                            .map(|(id, risk)| (id.clone(), *risk))
-                            .collect();
-                        match super::predictions::fit_recalibration(
-                            spec,
-                            &fold_outcomes,
-                            &other_folds,
-                            outcome_spec.outcome,
-                            outcome_spec.horizon,
-                        ) {
-                            Ok(cc) => fold_conversions.push(cc),
-                            Err(e) => {
-                                let reason = TxrRunReason::from_engine(e.engine_code(), e.detail());
-                                return Ok(failed_outcome(reason));
-                            }
-                        }
-                    }
-                    let stitched =
-                        super::predictions::stitch_rows(&predict_rows, &checked_by_patient);
-                    (
-                        TxrProbSource::Recalibrated,
-                        super::predictions::crosschecked_rows(
-                            &stitched,
-                            &fold_of,
-                            &fold_conversions,
-                            &c,
-                        ),
-                        Some((
-                            super::predictions::conversion_key(
+                    .map(|row| (row.patient_id.clone(), row.clone()))
+                    .collect();
+                let fold_of: std::collections::BTreeMap<String, usize> = train_bundle
+                    .patient_ids
+                    .iter()
+                    .zip(folds)
+                    .map(|(id, k)| (id.clone(), *k))
+                    .collect();
+                let outcomes_csv = bundle::parse_csv(
+                    &train_bundle
+                        .files
+                        .iter()
+                        .find(|f| f.name == "outcomes.csv")
+                        .map(|f| f.csv.clone())
+                        .unwrap_or_default(),
+                )
+                .unwrap_or_else(|_| bundle::CsvTable::empty());
+                match super::predictions::fit_recalibration(
+                    spec,
+                    &outcomes_csv,
+                    &map,
+                    outcome_spec.outcome,
+                    outcome_spec.horizon,
+                ) {
+                    Ok(c) => {
+                        // The shown column's PER-FOLD conversions (brief 3's
+                        // fixed-rule cross-fit, no extra method runs): fold k's
+                        // conversion is fitted on the OTHER folds' cohort scores
+                        // and outcomes ONLY — a cohort patient's shown chance
+                        // never used its own score, and a change to fold k's
+                        // follow-up times never moves its weights (F4). The FULL
+                        // conversion above stays the run's record
+                        // (conversions.json) exactly as today.
+                        let mut fold_conversions: Vec<super::predictions::Conversion> = Vec::new();
+                        for k in 0..super::predictions::CROSS_FIT_FOLDS {
+                            let other_ids: std::collections::BTreeSet<String> = fold_of
+                                .iter()
+                                .filter(|(_, kk)| **kk != k)
+                                .map(|(id, _)| id.clone())
+                                .collect();
+                            let fold_outcomes =
+                                super::predictions::outcomes_for_patients(&outcomes_csv, &other_ids);
+                            let other_folds: std::collections::BTreeMap<String, Option<f64>> = map
+                                .iter()
+                                .filter(|(id, _)| fold_of.get(id.as_str()).copied() != Some(k))
+                                .map(|(id, risk)| (id.clone(), *risk))
+                                .collect();
+                            match super::predictions::fit_recalibration(
+                                spec,
+                                &fold_outcomes,
+                                &other_folds,
                                 outcome_spec.outcome,
                                 outcome_spec.horizon,
+                            ) {
+                                Ok(cc) => fold_conversions.push(cc),
+                                Err(super::predictions::CalibrationError::NoUsableTrainingData { .. }) => {
+                                    // Condition (c) on ONE fold's conversion too:
+                                    // the run falls back to the saved conversion,
+                                    // and the rows stay the predict surface's own
+                                    // (never the cohort call's stitched ones).
+                                    let saved = super::predictions::saved_conversion_rows(
+                                        &asset.conversions,
+                                        outcome_spec.outcome,
+                                        outcome_spec.horizon,
+                                        predict_rows,
+                                    );
+                                    break 'conversion (saved.prob_source, saved.rows, saved.applied);
+                                }
+                                Err(e) => {
+                                    let reason = TxrRunReason::from_engine(e.engine_code(), e.detail());
+                                    return Ok(failed_outcome(reason));
+                                }
+                            }
+                        }
+                        let stitched =
+                            super::predictions::stitch_rows(&predict_rows, &checked_by_patient);
+                        break 'conversion (
+                            TxrProbSource::Recalibrated,
+                            super::predictions::crosschecked_rows(
+                                &stitched,
+                                &fold_of,
+                                &fold_conversions,
+                                &c,
                             ),
-                            c,
-                        )),
-                    )
-                }
-                Err(e) => {
-                    let reason = TxrRunReason::from_engine(e.engine_code(), e.detail());
-                    return Ok(failed_outcome(reason));
+                            Some((
+                                super::predictions::conversion_key(
+                                    outcome_spec.outcome,
+                                    outcome_spec.horizon,
+                                ),
+                                c,
+                            )),
+                        );
+                    }
+                    Err(super::predictions::CalibrationError::NoUsableTrainingData { .. }) => {
+                        // Condition (c): the cohort's own conversion cannot be
+                        // fitted (the full fit has no usable (score, label)
+                        // pair). The cohort call HAS run, but the shown rows are
+                        // NEVER replaced by its rows (no stitch): the predict
+                        // surface's own rows get the model's SAVED conversion,
+                        // exactly the predict-only arm.
+                        let saved = super::predictions::saved_conversion_rows(
+                            &asset.conversions,
+                            outcome_spec.outcome,
+                            outcome_spec.horizon,
+                            predict_rows,
+                        );
+                        break 'conversion (saved.prob_source, saved.rows, saved.applied);
+                    }
+                    Err(e) => {
+                        let reason = TxrRunReason::from_engine(e.engine_code(), e.detail());
+                        return Ok(failed_outcome(reason));
+                    }
                 }
             }
-        } else {
-            // A predict-only reuse: the saved model's own conversion (never
-            // an invented number — the training fit the package keeps with
-            // the model), or no chances with the reason on each row.
+            // A predict-only reuse — and the fallback arm (the cohort's
+            // outcomes cannot fit a conversion): the saved model's own
+            // conversion (never an invented number — the training fit the
+            // package keeps with the model), or no chances with the reason
+            // on each row.
             let saved = super::predictions::saved_conversion_rows(
                 &asset.conversions,
                 outcome_spec.outcome,
                 outcome_spec.horizon,
                 score.rows,
             );
-            (saved.prob_source, saved.rows, saved.applied)
+            break 'conversion (saved.prob_source, saved.rows, saved.applied);
         };
         let coverage = super::predictions::coverage(&rows);
 
@@ -2322,6 +2423,23 @@ fn crosscheck_too_small() -> bundle::BundleError {
         needed_patients: bundle::MIN_TRAINING_PATIENTS,
         needed_per_class: bundle::CROSSCHECK_FOLD_MIN_PER_CLASS,
     }
+}
+
+/// Whether a bundle refusal is one of the two "cannot fit" causes condition
+/// (a) names — [`BundleError::NoLearnableOutcome`] (no outcome reaches
+/// [`bundle::MIN_TRAINING_PATIENTS`] eligible patients) and
+/// [`BundleError::NoTrainingPatient`] (no eligible row at all: the outcome
+/// columns are present but empty, every event is on or before the decision
+/// day, or no patient meets `min_draws`) — which a reuse run's cohort maps
+/// to the saved-conversion FALLBACK (`None` for the whole cohort
+/// cross-check), never to a method failure. Every other `BundleError` still
+/// fails the method.
+fn is_cohort_cannot_fit(e: &bundle::BundleError) -> bool {
+    matches!(
+        e,
+        bundle::BundleError::NoLearnableOutcome { .. }
+            | bundle::BundleError::NoTrainingPatient { .. }
+    )
 }
 
 /// Every bundle a train-mode call builds, built without running anything —
@@ -7807,6 +7925,12 @@ mod tests {
         pub(super) calls: Arc<Mutex<Vec<SeamCall>>>,
         /// `Some` = the next call fails with this `(exit_code, timed_out)`.
         fail: Arc<Mutex<Option<(i32, bool)>>>,
+        /// `Some((call_index, exit_code, timed_out))` = the call at this
+        /// 0-based index among the seam's calls fails (a reuse run's cohort
+        /// call is index 1); the alternative to [`fail`] for a failure that
+        /// must come AFTER an earlier successful call. Only one of the two
+        /// may be set in a test.
+        pub(super) fail_at: Arc<Mutex<Option<(usize, i32, bool)>>>,
     }
 
     impl FakeStackRunSeam {
@@ -7814,6 +7938,7 @@ mod tests {
             Arc::new(Self {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 fail: Arc::new(Mutex::new(None)),
+                fail_at: Arc::new(Mutex::new(None)),
             })
         }
     }
@@ -7870,10 +7995,9 @@ mod tests {
             let scored = Self::read_scored(&req.bundle_dir);
             let params = Self::read_params(&req.bundle_dir);
             let has_train = req.bundle_dir.join("train").is_dir();
-            self.calls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(SeamCall {
+            let call_index = {
+                let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+                calls.push(SeamCall {
                     mode: req.mode,
                     mount: req
                         .model
@@ -7884,6 +8008,8 @@ mod tests {
                     params,
                     has_train,
                 });
+                calls.len() - 1
+            };
             // The mount is verified like the service's verify-before-bind.
             if let Some(m) = &req.model {
                 let digest = crate::modules::sandbox::stack::tree_sha256(&m.host_path)?;
@@ -7921,13 +8047,21 @@ mod tests {
                 status: "done".to_string(),
                 detail: serde_json::Value::Null,
             });
-            // The scripted failure arm (a non-zero exit / a timeout).
-            let (exit_code, timed_out) = self
-                .fail
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .unwrap_or((0, false));
+            // The scripted failure arm (a non-zero exit / a timeout): the
+            // indexed [`fail_at`] (a call AFTER an earlier success) wins over
+            // the next-call [`fail`]; the tests set only one of the two.
+            let (exit_code, timed_out) = {
+                let at = self.fail_at.lock().unwrap_or_else(|e| e.into_inner());
+                match *at {
+                    Some((i, c, t)) if i == call_index => (c, t),
+                    _ => self
+                        .fail
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .unwrap_or((0, false)),
+                }
+            };
             if exit_code != 0 || timed_out {
                 // A failed call writes the outputs the sandbox would have — a
                 // partial file is exactly what a real timeout leaves behind.
@@ -10841,6 +10975,161 @@ mod tests {
         req
     }
 
+    /// [`cohort_patients_table`] with the PFS columns replaced by the given
+    /// per-patient `(time, event)` cells (an empty cell = no pfs value at
+    /// all, so progression is not readable for that patient) — the OS columns
+    /// keep the fixture's, so death stays the learnable second outcome. The
+    /// ids stay the fixture's `C01..` so the predict-file subsetting matches.
+    fn cohort_patients_with_pfs(
+        pfs: &[(Option<&str>, Option<&str>)],
+    ) -> crate::modules::file_validator::types::ParsedTable {
+        let mut rows = Vec::new();
+        for (i, (t, e)) in pfs.iter().enumerate() {
+            let n = i + 1;
+            rows.push(vec![
+                Some(format!("C{n:02}")),
+                t.map(|s| s.to_string()),
+                e.map(|s| s.to_string()),
+                Some((120 + n * 10).to_string()),
+                Some(if n % 3 == 0 { "1" } else { "0" }.to_string()),
+            ]);
+        }
+        crate::modules::file_validator::types::ParsedTable {
+            source: crate::modules::file_validator::types::ParsedTableSource {
+                name: "fixture.csv".to_string(),
+                format: crate::modules::file_validator::types::TableFormat::Csv,
+            },
+            header_row: 1,
+            columns: [
+                "patient_id".to_string(),
+                "pfs_days".to_string(),
+                "pfs_event".to_string(),
+                "os_days".to_string(),
+                "os_event".to_string(),
+            ]
+            .to_vec(),
+            rows,
+        }
+    }
+
+    /// [`cohort_patients_table`] with EVERY outcome cell empty (the pfs and
+    /// os columns are present — the required column set — but every cell is
+    /// blank, and no response column exists): not one patient carries any
+    /// outcome to learn, so the cohort's own train bundle refuses with
+    /// [`bundle::BundleError::NoTrainingPatient`] at `min_draws`.
+    fn cohort_patients_with_no_outcomes(
+        n: usize,
+    ) -> crate::modules::file_validator::types::ParsedTable {
+        let rows = (0..n)
+            .map(|i| {
+                vec![
+                    Some(format!("C{:02}", i + 1)),
+                    None,
+                    None,
+                    None,
+                    None,
+                ]
+            })
+            .collect();
+        crate::modules::file_validator::types::ParsedTable {
+            source: crate::modules::file_validator::types::ParsedTableSource {
+                name: "fixture.csv".to_string(),
+                format: crate::modules::file_validator::types::TableFormat::Csv,
+            },
+            header_row: 1,
+            columns: [
+                "patient_id".to_string(),
+                "pfs_days".to_string(),
+                "pfs_event".to_string(),
+                "os_days".to_string(),
+                "os_event".to_string(),
+            ]
+            .to_vec(),
+            rows,
+        }
+    }
+
+    /// One data-carrying reuse of the risk-only fixture model over a CUSTOM
+    /// cohort patients table (the run's own side; the predict measurements
+    /// are the same patients'), with the asset carrying `conversions`: runs
+    /// the executor against the scripted seam and returns the verdict, the
+    /// run dir and the seam's calls.
+    async fn cohort_reuse_with_patients(
+        name: &str,
+        patients: crate::modules::file_validator::types::ParsedTable,
+        conversions: predictions::Conversions,
+    ) -> (MethodOutcome, PathBuf, Vec<SeamCall>) {
+        let _g = rootfs::scoped_data_root(test_data_dir(name));
+        let pool = merged_pool().await;
+        let seam = FakeStackRunSeam::new();
+        let exec = StackMethodExecutor::with_seam(pool, seam.clone());
+        let run_dir = rootfs::data_root();
+        let (asset_dir, digest) = fixture_asset(&run_dir);
+        make_method_dirs(&run_dir, "m-1");
+        let mut req = cohort_reuse_request(&asset_dir, &digest, "ctdna-tf-four-group");
+        req.input.patients = Some(patients.clone());
+        req.input.measurements = cohort_measurements_table_n(patients.rows.len());
+        req.input.predict_measurements = Some(cohort_measurements_table_n(patients.rows.len()));
+        req.model_ids[0].conversions = conversions;
+        let prepared = prepare_run(
+            &req.input,
+            &req.config,
+            TxrRunMode::Reuse,
+            &req.method_ids,
+            &req.model_ids,
+        )
+        .expect("the custom-cohort reuse fixture validates");
+        let (train, predict) = reuse_sides_with_a_smaller_predict_file(&prepared);
+        let (mut ctx, _cancel) = executor_ctx(
+            &run_dir,
+            "m-1",
+            Some(train),
+            Some(predict),
+            prepared.predict_patients.clone(),
+            false,
+            RunTarget::ReuseModel {
+                asset: req.model_ids[0].clone(),
+            },
+        );
+        ctx.config = req.config.clone();
+        let outcome = exec.execute(ctx).await.expect("verdict");
+        let calls = seam.calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (outcome, run_dir, calls)
+    }
+
+    /// The shown chance column is the SAVED map applied to the predict
+    /// surface's OWN risks (the scripted seam's per-call formula) — the
+    /// predict-only arm's rule — so the test sees that no cohort call's rows
+    /// were stitched in. A predict-surface patient the cut predict file never
+    /// scored keeps its own skipped note (the fixture cuts the bundle to the
+    /// first 12 cohort patients while the predict patients table keeps the
+    /// whole cohort).
+    fn assert_saved_conversion_chances(
+        run_dir: &Path,
+        predict_scored: &[String],
+        conversion: &predictions::Conversion,
+    ) {
+        let rows = recorded_chances(run_dir);
+        let scored: std::collections::BTreeSet<&str> =
+            predict_scored.iter().map(String::as_str).collect();
+        assert!(
+            rows.len() >= predict_scored.len(),
+            "the predict surface's rows (plus the skipped ones)"
+        );
+        for (id, p, note) in &rows {
+            if scored.contains(id.as_str()) {
+                let risk = seam_risk(predict_scored, id).expect("every surface patient is scored");
+                let want = conversion.apply(Some(risk)).expect("a scored risk");
+                assert_eq!(p, &format!("{want:.6}"), "{id}: the saved map of its own risk");
+                assert!(note.is_empty(), "{id}");
+            } else {
+                assert!(p.is_empty(), "{id}: a skipped patient has no chance");
+                assert!(!note.is_empty(), "{id}: the skipped reason is kept");
+            }
+        }
+    }
+
+
     /// The reuse fixture's prepared sides with the predict file kept whole
     /// AND three patients the cohort never saw appended (X31..X33, the same
     /// 3-draw pattern as C01): the predict surface is a strict superset of
@@ -11424,29 +11713,525 @@ mod tests {
         );
     }
 
-    /// Brief 4: a data-carrying reuse whose cohort is too small for the
-    /// cross-check is refused with the train path's
-    /// `BUNDLE_CROSSCHECK_TOO_SMALL` — before ANY container call (the check
-    /// is part of the cohort bundle stage, ahead of the predict-surface
-    /// call). A predict-only reuse (no cohort at all) and a
-    /// native-probability model (no conversion to cross-check) are never
-    /// refused by this.
+    /// Brief 1: a data-carrying reuse whose cohort is too small for the
+    /// cross-check FALLS BACK to the model's SAVED conversion instead of
+    /// refusing — this test REPLACES the old refusal pin
+    /// `executor_reuse_refuses_a_cohort_too_small_for_the_crosscheck`, on the
+    /// same 14-patient fixture (14 < 15 = [`bundle::CROSSCHECK_MIN_PATIENTS`]:
+    /// the cohort's bundles still build — every outcome has 14 eligible
+    /// patients, >= MIN_TRAINING_PATIENTS — but some fold's training part has
+    /// only 14 - ceil(14/3) = 9 < 10 known labels, the train path's refusal,
+    /// recomputed below to prove THIS test exercises condition (b)). The run
+    /// now finishes Converted: the shown rows are the predict-surface ones
+    /// with the saved map's chances, the ONLY container call is the
+    /// predict-surface one (zero COHORT calls — the `BUNDLE_CROSSCHECK_TOO_
+    /// SMALL` refusal came before any cohort call) and conversions.json is
+    /// the saved map, exactly as a predict-only reuse records it.
     #[tokio::test]
-    async fn executor_reuse_refuses_a_cohort_too_small_for_the_crosscheck() {
-        let _g = rootfs::scoped_data_root(test_data_dir("executor-reuse-too-small"));
+    async fn executor_reuse_falls_back_to_the_saved_conversion_on_a_too_small_cohort() {
+        let n = bundle::CROSSCHECK_MIN_PATIENTS - 1;
+        let saved = saved_logistic_map();
+        let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+            "executor-reuse-too-small",
+            cohort_patients_table_n(n),
+            saved.clone(),
+        )
+        .await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted));
+        assert_eq!(
+            calls.len(),
+            1,
+            "the predict-surface call only — no cohort call (the too-small \
+             refusal came before it)"
+        );
+        assert_eq!(calls[0].mode, MethodRunMode::ReuseModel);
+        assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+        assert_eq!(
+            predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+            saved,
+            "the saved map, recorded as the predict-only arm records it"
+        );
+    }
+
+    /// Brief 1 (condition b): a cohort AT or above
+    /// [`bundle::CROSSCHECK_MIN_PATIENTS`] whose labels do NOT give both
+    /// classes (only the label condition fails — the size is fine) falls back
+    /// to the saved conversion instead of refusing: an all-censored-before-
+    /// the-look-ahead cohort (every pfs follow-up ends before the horizon —
+    /// no label at all) and a one-class cohort (every event by the
+    /// look-ahead — nobody followed beyond it). Both finish Converted with
+    /// the saved map's chances on the predict surface's rows, one call.
+    #[tokio::test]
+    async fn executor_reuse_falls_back_for_censored_and_one_class_cohorts() {
+        let all_censored: Vec<(Option<&str>, Option<&str>)> =
+            (0..30).map(|_| (Some("100"), Some("0"))).collect();
+        let one_class: Vec<(Option<&str>, Option<&str>)> =
+            (0..30).map(|_| (Some("100"), Some("1"))).collect();
+        for (name, pfs) in [
+            ("executor-reuse-censored", all_censored),
+            ("executor-reuse-one-class", one_class),
+        ] {
+            let saved = saved_logistic_map();
+            let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+                name,
+                cohort_patients_with_pfs(&pfs),
+                saved.clone(),
+            )
+            .await;
+            assert_eq!(
+                outcome.state,
+                TxrMethodState::Finished,
+                "{name}: {:?}",
+                outcome.reason
+            );
+            assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted), "{name}");
+            assert_eq!(
+                calls.len(),
+                1,
+                "{name}: the predict-surface call only — no cohort call"
+            );
+            assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+            assert_eq!(
+                predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+                saved,
+                "{name}: the saved map recorded"
+            );
+        }
+    }
+
+    /// Brief 1 (condition a): a cohort whose own train call has NO learnable
+    /// outcome (every outcome's eligible patients are below
+    /// [`bundle::MIN_TRAINING_PATIENTS`] — an effectively empty outcome
+    /// column for learning) no longer refuses the method with
+    /// `BUNDLE_NO_LEARNABLE_OUTCOME`: the run falls back to the saved
+    /// conversion (Converted), with only the predict-surface call (no cohort
+    /// call) and the saved map recorded.
+    #[tokio::test]
+    async fn executor_reuse_falls_back_when_no_outcome_is_learnable() {
+        let n = bundle::MIN_TRAINING_PATIENTS - 1;
+        let saved = saved_logistic_map();
+        let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+            "executor-reuse-no-learnable",
+            cohort_patients_table_n(n),
+            saved.clone(),
+        )
+        .await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted));
+        assert_eq!(
+            calls.len(),
+            1,
+            "the predict-surface call only — the cohort stage is skipped for \
+             a cohort with no learnable outcome"
+        );
+        assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+        assert_eq!(
+            predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+            saved
+        );
+    }
+
+    /// Brief 1: the fallback with a saved model that has NO usable
+    /// conversion (it kept none) — the same too-small cohort still succeeds:
+    /// prob_source `none`, every scored row carries the existing predict-only
+    /// note, no conversions.json is written, and the one predict-surface
+    /// call runs (no cohort call).
+    #[tokio::test]
+    async fn executor_reuse_falls_back_with_no_usable_saved_conversion() {
+        let n = bundle::CROSSCHECK_MIN_PATIENTS - 1;
+        let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+            "executor-reuse-too-small-no-map",
+            cohort_patients_table_n(n),
+            predictions::Conversions::new(),
+        )
+        .await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::None));
+        assert_eq!(outcome.coverage.as_ref().map(|c| c.scored), Some(0));
+        let rows = recorded_chances(&run_dir);
+        assert!(!rows.is_empty());
+        let scored: std::collections::BTreeSet<&str> =
+            calls[0].scored.iter().map(String::as_str).collect();
+        for (id, p, note) in &rows {
+            assert!(p.is_empty(), "{id}: no probability");
+            if scored.contains(id.as_str()) {
+                assert_eq!(
+                    note,
+                    "no native probability, and this saved model has no score-to-chance conversion (it was saved before the app kept one)"
+                );
+            } else {
+                assert!(!note.is_empty(), "{id}: the skipped reason is kept");
+            }
+        }
+        assert!(
+            !run_dir
+                .join("output/m-1")
+                .join(predictions::CONVERSIONS_FILE)
+                .exists(),
+            "nothing was applied, nothing recorded"
+        );
+        assert_eq!(
+            calls.len(),
+            1,
+            "the predict-surface call only — no cohort call"
+        );
+    }
+
+    /// Brief 1 (condition c): a cohort that PASSES the cross-check (its
+    /// strata outcome is the learned DEATH outcome — the run's shown
+    /// progression column is empty, so the bundle learns only death; the
+    /// strata and the fit therefore read different outcomes) but whose FULL
+    /// conversion cannot be fitted (no usable progression (score, label)
+    /// pair — n == 0) falls back AFTER the cohort call: the run finishes
+    /// Converted, the shown rows are the predict surface's OWN rows (never
+    /// the cohort call's stitched values) and conversions.json is the saved
+    /// map.
+    #[tokio::test]
+    async fn executor_reuse_falls_back_when_the_cohort_fit_has_no_usable_pairs() {
+        // pfs columns entirely empty: progression is not learned (the shown
+        // outcome), death is (30 eligible) — the cross-check stratifies on
+        // death and passes, then the full fit on progression has no pair.
+        let empty: Vec<(Option<&str>, Option<&str>)> = (0..30).map(|_| (None, None)).collect();
+        let saved = saved_logistic_map();
+        let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+            "executor-reuse-fit-no-pairs",
+            cohort_patients_with_pfs(&empty),
+            saved.clone(),
+        )
+        .await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted));
+        assert_eq!(
+            calls.len(),
+            2,
+            "the predict-surface call + the cohort call (the fit refusal comes \
+             AFTER the cohort call)"
+        );
+        // The shown rows are the predict surface's OWN — its 12 patients with
+        // the saved map's chances, never the cohort call's 30 stitched rows
+        // (the helper proves the chance values come from the predict call's
+        // risks); the count is the surface's 12 + the 18 predict-table
+        // patients the cut bundle never scored.
+        assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+        let chance = bundle::parse_csv(
+            &std::fs::read_to_string(run_dir.join("output/m-1/chance.csv")).unwrap(),
+        )
+        .unwrap();
+        let ids = chance.col("patient_id").unwrap();
+        assert_eq!(ids.len(), 30, "the predict surface + its skipped rows");
+        assert_eq!(
+            predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+            saved,
+            "the saved map recorded by the fallback"
+        );
+    }
+
+    /// Brief 2 (the `BUNDLE_NO_TRAINING_PATIENT` arm of condition (a)): a
+    /// cohort whose pfs, os AND response cells are ALL empty — not one
+    /// patient carries any outcome to learn, so the first-stage train bundle
+    /// gets no row at all — no longer refuses the method with
+    /// `BUNDLE_NO_TRAINING_PATIENT`: it is the same "cannot fit" cause as
+    /// [`bundle::BundleError::NoLearnableOutcome`], so the run falls back to
+    /// the saved conversion (Converted), with only the predict-surface call
+    /// (no cohort call — the fallback is marked before the cohort stage is
+    /// even entered) and the saved map recorded.
+    #[tokio::test]
+    async fn executor_reuse_falls_back_when_the_cohort_has_no_outcome_data_at_all() {
+        let saved = saved_logistic_map();
+        let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+            "executor-reuse-no-outcome-data",
+            cohort_patients_with_no_outcomes(30),
+            saved.clone(),
+        )
+        .await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted));
+        assert_eq!(
+            calls.len(),
+            1,
+            "the predict-surface call only — no cohort call (the \
+             BUNDLE_NO_TRAINING_PATIENT cause is the first-stage mark)"
+        );
+        assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+        assert_eq!(
+            predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+            saved,
+            "the saved map, recorded as the predict-only arm records it"
+        );
+    }
+
+    /// Brief 1 (condition c) at the FOLD level: a cohort that PASSES the
+    /// cross-check AND whose FULL conversion can be fitted, but where ONE
+    /// fold's training part (the OTHER folds' patients) carries no usable
+    /// progression (score, label) pair — n == 0 there — falls back to the
+    /// saved conversion AFTER the cohort call, exactly like the full-fit
+    /// case. Construction: every patient keeps the fixture's DEATH follow-up
+    /// (the cohort learns death only — a single progression pair stays below
+    /// [`bundle::MIN_TRAINING_PATIENTS`], so the cross-check stratifies on
+    /// death and passes while the conversion fits progression), and that ONE
+    /// progression label belongs to a patient a probe places in fold 0 — so
+    /// fold 0's training part has no progression label at all while the full
+    /// fit (and the other two folds) have one.
+    #[tokio::test]
+    async fn executor_reuse_falls_back_when_one_fold_fit_has_no_usable_pairs() {
+        let saved = saved_logistic_map();
+        // Probe 1 (the no-progression cohort): the folds, which depend on the
+        // DEATH strata alone — progression is not learned in either the blank
+        // or the single-pair shape (0 or 1 eligible patients), so these are
+        // the folds the real run uses.
+        let blank: Vec<(Option<&str>, Option<&str>)> = (0..30).map(|_| (None, None)).collect();
+        let kept_patient = {
+            let _g = rootfs::scoped_data_root(test_data_dir("executor-reuse-fold-c-probe"));
+            let run_dir = rootfs::data_root();
+            let (asset_dir, digest) = fixture_asset(&run_dir);
+            make_method_dirs(&run_dir, "m-1");
+            let mut req = cohort_reuse_request(&asset_dir, &digest, "ctdna-tf-four-group");
+            req.input.patients = Some(cohort_patients_with_pfs(&blank));
+            req.input.measurements = cohort_measurements_table_n(30);
+            req.input.predict_measurements = Some(cohort_measurements_table_n(30));
+            req.model_ids[0].conversions = saved.clone();
+            let prepared = prepare_run(
+                &req.input,
+                &req.config,
+                TxrRunMode::Reuse,
+                &req.method_ids,
+                &req.model_ids,
+            )
+            .expect("the probe fixture validates");
+            let train = prepared
+                .train
+                .clone()
+                .expect("the Files-mode reuse carries the cohort");
+            let facts = crate::modules::method_list::builtin()
+                .method("ctdna-tf-four-group")
+                .expect("facts");
+            let (folds, train_bundle) = reuse_fixture_crosscheck(&train, facts, &req.config, 4, 2);
+            train_bundle
+                .patient_ids
+                .iter()
+                .zip(&folds)
+                .find(|(_, f)| **f == 0)
+                .map(|(id, _)| id.clone())
+                .expect("fold 0 has a patient")
+        };
+        // The real cohort: every patient keeps the fixture's DEATH follow-up
+        // (death is the one learned outcome — one progression pair stays
+        // below [`bundle::MIN_TRAINING_PATIENTS`], so the cross-check
+        // stratifies on death and passes) and the ONE progression pair,
+        // followed BEYOND the look-ahead (label 0 — one usable pair for the
+        // FULL fit), on the patient probe 1 placed in fold 0.
+        let idx: usize = kept_patient[1..]
+            .parse::<usize>()
+            .expect("the C<nn> id is 1-based")
+            .checked_sub(1)
+            .expect("1-based id");
+        let mut pfs: Vec<(Option<&str>, Option<&str>)> = vec![(None, None); 30];
+        pfs[idx] = (Some("300"), Some("0"));
+        let patients = cohort_patients_with_pfs(&pfs);
+
+        // Probe 2 (the real cohort): the SAME bundle constructions the
+        // executor uses — the cross-check passes; the FULL conversion fits
+        // (its one (score, label) pair is usable, so this is NOT the full-fit
+        // (c) case); and fold 0's training part — the OTHER folds' patients,
+        // exactly the `other_ids` of the per-fold fit — has NO usable pair,
+        // the fold-level (c) case. The cohort scores are the scripted seam's
+        // deterministic per-row hazards over the cohort call's scored ids
+        // (the test bundle over the cohort itself, SORTED — the same ids the
+        // executor's cohort call writes).
+        {
+            let _g = rootfs::scoped_data_root(test_data_dir("executor-reuse-fold-c-probe2"));
+            let run_dir = rootfs::data_root();
+            let (asset_dir, digest) = fixture_asset(&run_dir);
+            make_method_dirs(&run_dir, "m-1");
+            let mut req = cohort_reuse_request(&asset_dir, &digest, "ctdna-tf-four-group");
+            req.input.patients = Some(patients.clone());
+            req.input.measurements = cohort_measurements_table_n(30);
+            req.input.predict_measurements = Some(cohort_measurements_table_n(30));
+            req.model_ids[0].conversions = saved.clone();
+            let prepared = prepare_run(
+                &req.input,
+                &req.config,
+                TxrRunMode::Reuse,
+                &req.method_ids,
+                &req.model_ids,
+            )
+            .expect("the real-cohort fixture validates");
+            let train = prepared
+                .train
+                .clone()
+                .expect("the Files-mode reuse carries the cohort");
+            let facts = crate::modules::method_list::builtin()
+                .method("ctdna-tf-four-group")
+                .expect("facts");
+            let (folds, train_bundle) = reuse_fixture_crosscheck(&train, facts, &req.config, 4, 2);
+            let settings = method_bundle_settings(&req.config, 4);
+            let bundles = method_bundles(&train, None, facts, &settings, 2).expect("bundles");
+            assert_eq!(
+                bundles.test.scored, train_bundle.patient_ids,
+                "the cohort call scores the whole cohort, sorted"
+            );
+            let outcomes_csv = bundle::parse_csv(
+                &train_bundle
+                    .files
+                    .iter()
+                    .find(|f| f.name == "outcomes.csv")
+                    .expect("outcomes.csv")
+                    .csv,
+            )
+            .expect("the bundle's own CSV parses");
+            let spec = predictions::PredictionSpec::new(facts);
+            let cohort_map: std::collections::BTreeMap<String, Option<f64>> =
+                train_bundle
+                    .patient_ids
+                    .iter()
+                    .map(|id| (id.clone(), seam_risk(&bundles.test.scored, id)))
+                    .collect();
+            predictions::fit_recalibration(
+                &spec,
+                &outcomes_csv,
+                &cohort_map,
+                "progression",
+                Some(238.0),
+            )
+            .expect("the FULL conversion fits — its one (score, label) pair is usable");
+            let fold_of: std::collections::BTreeMap<String, usize> = train_bundle
+                .patient_ids
+                .iter()
+                .zip(&folds)
+                .map(|(id, k)| (id.clone(), *k))
+                .collect();
+            assert_eq!(
+                fold_of[&kept_patient], 0,
+                "probe 1 predicted the kept patient's fold"
+            );
+            let other_ids: std::collections::BTreeSet<String> = train_bundle
+                .patient_ids
+                .iter()
+                .filter(|id| fold_of[id.as_str()] != 0)
+                .cloned()
+                .collect();
+            let fold_outcomes = predictions::outcomes_for_patients(&outcomes_csv, &other_ids);
+            let other_folds: std::collections::BTreeMap<String, Option<f64>> = cohort_map
+                .iter()
+                .filter(|(id, _)| other_ids.contains(id.as_str()))
+                .map(|(id, r)| (id.clone(), *r))
+                .collect();
+            let fold_fit = predictions::fit_recalibration(
+                &spec,
+                &fold_outcomes,
+                &other_folds,
+                "progression",
+                Some(238.0),
+            );
+            assert!(
+                matches!(
+                    fold_fit,
+                    Err(predictions::CalibrationError::NoUsableTrainingData { .. })
+                ),
+                "fold 0's training part has no usable pair: {fold_fit:?}"
+            );
+        }
+
+        // The run: the fallback fires in the per-fold fit, AFTER the cohort
+        // call — Converted, the predict surface's own rows with the saved
+        // map, and the saved map recorded.
+        let (outcome, run_dir, calls) =
+            cohort_reuse_with_patients("executor-reuse-fold-c", patients, saved.clone()).await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted));
+        assert_eq!(
+            calls.len(),
+            2,
+            "the predict-surface call + the cohort call (the fold-level refusal \
+             comes AFTER the cohort call, in the per-fold fit)"
+        );
+        assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+        assert_eq!(
+            predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+            saved,
+            "the saved map recorded by the fallback"
+        );
+    }
+
+    /// Brief 2: the censored/one-class fallback with a saved model that has
+    /// NO usable conversion (it kept none) — the same 30-patient
+    /// all-censored-before-the-look-ahead and one-class cohorts still
+    /// succeed: prob_source `none`, every scored row carries the predict-only
+    /// "saved before the app kept one" note, no conversions.json is written,
+    /// and the one predict-surface call runs (no cohort call).
+    #[tokio::test]
+    async fn executor_reuse_falls_back_with_no_saved_map_for_censored_and_one_class_cohorts() {
+        let all_censored: Vec<(Option<&str>, Option<&str>)> =
+            (0..30).map(|_| (Some("100"), Some("0"))).collect();
+        let one_class: Vec<(Option<&str>, Option<&str>)> =
+            (0..30).map(|_| (Some("100"), Some("1"))).collect();
+        for (name, pfs) in [
+            ("executor-reuse-censored-no-map", all_censored),
+            ("executor-reuse-one-class-no-map", one_class),
+        ] {
+            let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+                name,
+                cohort_patients_with_pfs(&pfs),
+                predictions::Conversions::new(),
+            )
+            .await;
+            assert_eq!(
+                outcome.state,
+                TxrMethodState::Finished,
+                "{name}: {:?}",
+                outcome.reason
+            );
+            assert_eq!(outcome.prob_source, Some(TxrProbSource::None), "{name}");
+            assert_eq!(outcome.coverage.as_ref().map(|c| c.scored), Some(0), "{name}");
+            let rows = recorded_chances(&run_dir);
+            assert!(!rows.is_empty(), "{name}");
+            let scored: std::collections::BTreeSet<&str> =
+                calls[0].scored.iter().map(String::as_str).collect();
+            for (id, p, note) in &rows {
+                assert!(p.is_empty(), "{name} {id}: no probability");
+                if scored.contains(id.as_str()) {
+                    assert_eq!(
+                        note,
+                        "no native probability, and this saved model has no score-to-chance conversion (it was saved before the app kept one)",
+                        "{name} {id}: the predict-only note"
+                    );
+                } else {
+                    assert!(!note.is_empty(), "{name} {id}: the skipped reason is kept");
+                }
+            }
+            assert!(
+                !run_dir
+                    .join("output/m-1")
+                    .join(predictions::CONVERSIONS_FILE)
+                    .exists(),
+                "{name}: nothing was applied, nothing recorded"
+            );
+            assert_eq!(
+                calls.len(),
+                1,
+                "{name}: the predict-surface call only — no cohort call"
+            );
+        }
+    }
+
+    /// Brief 1: a REAL container failure during the cohort path (the cohort
+    /// call itself, the second call) still fails the method — it is not one
+    /// of the "cannot fit" conditions, so no fallback happens: the executor
+    /// surfaces the typed PREDICTION_INVALID failure (the drive records it as
+    /// the method's failure), and no chance column is served.
+    #[tokio::test]
+    async fn executor_reuse_cohort_call_failure_still_fails_the_method() {
+        let _g = rootfs::scoped_data_root(test_data_dir("executor-reuse-cohort-failure"));
         let pool = merged_pool().await;
         let seam = FakeStackRunSeam::new();
+        *seam.fail_at.lock().unwrap_or_else(|e| e.into_inner()) = Some((1, 3, false));
         let exec = StackMethodExecutor::with_seam(pool, seam.clone());
         let run_dir = rootfs::data_root();
         let (asset_dir, digest) = fixture_asset(&run_dir);
         make_method_dirs(&run_dir, "m-1");
-        let method = "ctdna-tf-four-group";
-        // 14 < 15 = [`bundle::CROSSCHECK_MIN_PATIENTS`]: the cohort's
-        // bundles still build (every outcome has 14 eligible patients,
-        // >= MIN_TRAINING_PATIENTS), but some fold's training part has only
-        // 14 - ceil(14/3) = 9 < 10 known labels — the train path's refusal.
-        let n = bundle::CROSSCHECK_MIN_PATIENTS - 1;
-        let req = small_cohort_reuse_request(&asset_dir, &digest, method, n);
+        let mut req = cohort_reuse_request(&asset_dir, &digest, "ctdna-tf-four-group");
+        req.model_ids[0].conversions = saved_logistic_map();
         let prepared = prepare_run(
             &req.input,
             &req.config,
@@ -11454,16 +12239,12 @@ mod tests {
             &req.method_ids,
             &req.model_ids,
         )
-        .expect("the small-cohort reuse fixture validates");
+        .expect("the full-cohort reuse fixture validates");
         let (train, predict) = reuse_sides_with_a_smaller_predict_file(&prepared);
-        let facts = crate::modules::method_list::builtin()
-            .method(method)
-            .expect("facts");
-
         let (mut ctx, _cancel) = executor_ctx(
             &run_dir,
             "m-1",
-            Some(train.clone()),
+            Some(train),
             Some(predict),
             prepared.predict_patients.clone(),
             false,
@@ -11472,30 +12253,19 @@ mod tests {
             },
         );
         ctx.config = req.config.clone();
-        // The refusal is [`cohort_folds`]'s OWN over the same cohort bundle,
-        // code and detail — the one construction the train path refuses on.
-        let settings = method_bundle_settings(&ctx.config, ctx.cpus);
-        let bundles = method_bundles(&train, None, facts, &settings, ctx.min_draws)
-            .expect("the 14-patient cohort's bundles still build");
-        let needs = needs_list(facts, &bundles.train.outcomes, &settings);
-        let displayed = run_task(facts, ctx.config.endpoint, settings.look_ahead_day);
-        let refusal = cohort_folds(&bundles.train, &needs, &displayed, &settings)
-            .expect_err("14 patients: some fold's training part has fewer than 10 known labels");
-
-        let outcome = exec.execute(ctx).await.expect("verdict");
-        assert_eq!(outcome.state, TxrMethodState::Failed);
-        let reason = outcome.reason.expect("a failure reason");
-        assert_eq!(
-            (reason.code.as_str(), reason.detail),
-            (refusal.code(), refusal.to_string())
-        );
-        let calls = seam.calls.lock().unwrap_or_else(|e| e.into_inner());
+        let err = exec
+            .execute(ctx)
+            .await
+            .err()
+            .expect("the cohort call failure is surfaced as an Err, never an Ok fallback verdict");
+        assert_eq!(err.error_code(), "PREDICTION_INVALID");
+        assert!(err.to_string().contains("exit code 3"), "{err}");
+        let calls = seam.calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(calls.len(), 2, "the predict-surface call + the failed cohort call");
         assert!(
-            calls.is_empty(),
-            "zero container calls for a too-small cohort (the predict-surface \
-             call is skipped too: the cohort stage comes first)"
+            !run_dir.join("output/m-1/chance.csv").exists(),
+            "no shown column when the cohort call failed"
         );
-        drop(calls);
     }
 
     /// A native-probability saved model (landmark-cox-current declares
