@@ -1762,8 +1762,14 @@ export interface MethodRunRequest {
    */
   model_out_dir?: string
   /**
-   * Per-run CPU cap: `OMP/OPENBLAS/MKL_NUM_THREADS` are set to this value
-   *  (after the prefix's `1` defaults — last-wins, TEST-05).
+   * Per-run CPU cap: every variable of `THREAD_CAP_VARS` — the
+   *  OpenMP/OpenBLAS/MKL trio plus TensorFlow, numexpr, numba, loky,
+   *  polars, rayon and R's own pools (data.table, mclapply) — is set to
+   *  this value, after the prefix's `1` defaults (last-wins, TEST-05).
+   *  Pools size themselves by the VISIBLE cores, which would exceed the
+   *  sandbox's `prlimit --nproc=512` (TensorFlow aborts at fit on a
+   *  many-core host); capping every pool at `n_cpu` is what makes the
+   *  budget spendable.
    */
   n_cpu: number
   /** Host dir where `/output` is written (under the staging tree — DEC-6). */

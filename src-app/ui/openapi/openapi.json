@@ -11363,7 +11363,7 @@
             ]
           },
           "n_cpu": {
-            "description": "Per-run CPU cap: `OMP/OPENBLAS/MKL_NUM_THREADS` are set to this value\n (after the prefix's `1` defaults — last-wins, TEST-05).",
+            "description": "Per-run CPU cap: every variable of `THREAD_CAP_VARS` — the\n OpenMP/OpenBLAS/MKL trio plus TensorFlow, numexpr, numba, loky,\n polars, rayon and R's own pools (data.table, mclapply) — is set to\n this value, after the prefix's `1` defaults (last-wins, TEST-05).\n Pools size themselves by the VISIBLE cores, which would exceed the\n sandbox's `prlimit --nproc=512` (TensorFlow aborts at fit on a\n many-core host); capping every pool at `n_cpu` is what makes the\n budget spendable.",
             "type": "integer",
             "format": "uint32",
             "minimum": 0
