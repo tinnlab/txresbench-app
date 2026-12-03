@@ -45,13 +45,43 @@ pub mod routes;
 pub mod runtime;
 pub mod types;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use aide::axum::ApiRouter;
 use linkme::distributed_slice;
 use sqlx::SqlitePool;
 
 use txresbench_framework::{AppModule, ModuleContext, ModuleEntry, MODULE_ENTRIES};
+
+/// The run-request body cap (bug-run-request-size): `POST /api/txr/runs` and
+/// `POST /api/txr/runs/marker-ranking` carry the PARSED TABLES (column names
+/// once, then one cell-string array per row) — the plan's large case
+/// (294 markers x 100 patients x 10 draws) is ~11 MB, so the axum-default
+/// 2 MB ceiling refused a file the validator accepts. 256 MiB ≈ 7M long rows:
+/// a file the validator accepts can run; a body over it is still refused,
+/// with the named RUN_TOO_LARGE answer. This is the ONE constant — the
+/// app-side `runs.max_body_bytes` config (`config::RunsConfig`) defaults to
+/// it and the route state carries the effective value.
+pub const RUN_BODY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+
+/// The app-side `runs:` config as installed for THIS process by
+/// `lib.rs::build_app` ([`install_runs_config`]) before module init. First
+/// install wins; the openapi-gen path and module unit tests leave it unset,
+/// and [`runs_config`] then returns the defaults (256 MiB), which is exactly
+/// the production default.
+static RUNS_CONFIG: OnceLock<crate::config::RunsConfig> = OnceLock::new();
+
+/// Install the resolved app-side `runs:` config. Called by `lib.rs::build_app`
+/// (with the same explicit-config resolution the `demo:` block gets); once per
+/// process, before `initialize_modules` — the module's `init` reads it.
+pub fn install_runs_config(cfg: crate::config::RunsConfig) {
+    let _ = RUNS_CONFIG.set(cfg);
+}
+
+/// The installed `runs:` config (defaults when never installed).
+pub(crate) fn runs_config() -> crate::config::RunsConfig {
+    RUNS_CONFIG.get().cloned().unwrap_or_default()
+}
 
 /// The module instance. It holds the process pool for the boot-time work this
 /// node owns (CONS-EE-1: `database::get_database_pool`'s single pool; the
@@ -65,6 +95,10 @@ pub struct ExecutionEngineModule {
     runtime: Option<Arc<runtime::RunRuntime>>,
     env: Option<Arc<dyn orchestrator::EnvProvider>>,
     executor: Option<Arc<dyn orchestrator::MethodExecutor>>,
+    /// The run-body cap (`runs.max_body_bytes`; the
+    /// [`RUN_BODY_LIMIT_BYTES`] default) — carried into `TxrRouteState` for
+    /// the run create + marker-ranking routes' body limit.
+    run_body_limit: usize,
 }
 
 impl ExecutionEngineModule {
@@ -74,6 +108,7 @@ impl ExecutionEngineModule {
             runtime: None,
             env: None,
             executor: None,
+            run_body_limit: RUN_BODY_LIMIT_BYTES,
         }
     }
 
@@ -133,6 +168,11 @@ impl AppModule for ExecutionEngineModule {
         self.executor = Some(Arc::new(orchestrator::StackMethodExecutor::new(
             (*pool).clone(),
         )));
+        // The app-side `runs:` cap (the run create + marker-ranking body
+        // limit): installed by `build_app` with the same explicit-config
+        // resolution as `demo:`; defaults to RUN_BODY_LIMIT_BYTES when never
+        // installed (the openapi-gen path, module unit tests).
+        self.run_body_limit = runs_config().max_body_bytes as usize;
         tracing::info!(
             envs = list.images.envs.len(),
             sequence = list.sequence,
@@ -169,6 +209,7 @@ impl AppModule for ExecutionEngineModule {
                 .executor
                 .clone()
                 .expect("init installs the executor before register_routes"),
+            run_body_limit: self.run_body_limit,
         };
         router.merge(routes::txr_routes(state))
     }

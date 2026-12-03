@@ -1199,6 +1199,33 @@ describe('ChooseMethodsPage method picker + create path (qa-fixes3 ITEM-1 / TEST
     expect(screen.getByTestId('txr-method-card-direct-on')).toBeTruthy()
   })
 
+  it('a 413 RUN_TOO_LARGE shows the server run-too-large message (never the body-read text)', async () => {
+    api.getConfig.mockResolvedValue({ config: null })
+    api.createRun.mockRejectedValue({
+      status: 413,
+      error_code: 'RUN_TOO_LARGE',
+      message:
+        'The run is too large to start: its tables are over 256 MB. Remove patients or markers you do not need, or split the file.',
+    })
+    seedStore()
+    renderPage()
+    await settle()
+    await chooseOnly('direct-on')
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('txr-run-bar-run'))
+      await Promise.resolve()
+    })
+    await settle(0)
+    await settle(0)
+    // The run error line carries the SERVER's message — the old
+    // "the request body could not be read" rejection is never shown.
+    expect(screen.getByTestId('txr-run-create-error').textContent).toBe(
+      'The run is too large to start: its tables are over 256 MB. Remove patients or markers you do not need, or split the file.',
+    )
+    expect(screen.getByTestId('route-location').textContent).toBe('/choose-methods')
+  })
+
   it('the transient null-validation state renders the pending line, never a fabricated inventory', async () => {
     api.getConfig.mockResolvedValue({ config: null })
     seedStore({ validation: null })
@@ -3007,6 +3034,61 @@ describe('ChooseMethodsPage single-marker-choice round 2', () => {
           'Fewer than 10 patients have a draw before and during treatment and a known outcome by day 84, so the markers cannot be ranked.',
       },
     })
+  })
+
+  it('a 413 RUN_TOO_LARGE with a shown method needing a ranking shows the SERVER message on the marker line', async () => {
+    // The framework transport's rejection shape: the server's `error` text
+    // with status + error_code attached.
+    api.markerRanking.mockRejectedValue(
+      Object.assign(
+        new Error(
+          'The run is too large to start: its tables are over 256 MB. Remove patients or markers you do not need, or split the file.',
+        ),
+        { status: 413, error_code: 'RUN_TOO_LARGE' },
+      ),
+    )
+    seedStore({ validation: rankingValidation() })
+    renderPage()
+    await settle(300)
+    await settle(0)
+    // The fixture's SHOWN cards carry no-list methods, so the 413 has a
+    // method the plan affects: the line shows the server's message — never
+    // the old "the request body could not be read" text.
+    const line = screen.getByTestId('txr-run-single-marker-line')
+    expect(line.textContent).toBe(
+      'The run is too large to start: its tables are over 256 MB. Remove patients or markers you do not need, or split the file.',
+    )
+    expect(line.textContent).not.toContain('could not be read')
+    expect(screen.queryByTestId('txr-run-single-marker-change')).toBeNull()
+  })
+
+  it('the same 413 with NO shown method needing a ranking shows no line', async () => {
+    // The line is about the methods the plan affects: even the named
+    // RUN_TOO_LARGE rejection stays away when no shown card has no fixed
+    // list (round 2 — every other failure already shows nothing).
+    api.markerRanking.mockRejectedValue(
+      Object.assign(
+        new Error(
+          'The run is too large to start: its tables are over 256 MB. Remove patients or markers you do not need, or split the file.',
+        ),
+        { status: 413, error_code: 'RUN_TOO_LARGE' },
+      ),
+    )
+    const fixed = catalogue().map(m => ({
+      ...m,
+      required_markers: {
+        list_source: 'fixture',
+        match: 'all' as const,
+        min_fraction: 1,
+        markers: [{ id: 'ldh', id_system: 'LOINC', name: 'LDH' }],
+      },
+    }))
+    api.listMethods.mockResolvedValue({ methods: fixed, total: fixed.length })
+    seedStore({ validation: rankingValidation() })
+    renderPage()
+    await settle(300)
+    await settle(0)
+    expect(screen.queryByTestId('txr-run-single-marker-line')).toBeNull()
   })
 
   it('the line is absent when no shown method has no fixed list (the plan does not touch them)', async () => {

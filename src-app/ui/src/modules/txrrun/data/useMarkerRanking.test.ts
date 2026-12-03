@@ -138,6 +138,37 @@ describe('useMarkerRanking', () => {
     })
     expect(result.current.response).toBeNull()
     expect(result.current.error).toBe('route down')
+    // A plain Error carries no status/error_code: the page cannot treat it as
+    // the named 413, so the line stays away (main's behaviour).
+    expect(result.current.errorStatus).toBeNull()
+    expect(result.current.errorCode).toBeNull()
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('a 413 RUN_TOO_LARGE surfaces the SERVER message on the ranking line (never the body-read text)', async () => {
+    // The framework transport's rejection shape (an Error carrying the
+    // status + error_code + the server's `error` text).
+    const tooLarge = Object.assign(
+      new Error(
+        'The run is too large to start: its tables are over 256 MB. Remove patients or markers you do not need, or split the file.',
+      ),
+      { status: 413, error_code: 'RUN_TOO_LARGE' },
+    )
+    api.markerRanking.mockRejectedValue(tooLarge)
+    const { result } = renderHook(() => useMarkerRanking(request()))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(MARKER_RANKING_DEBOUNCE_MS)
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(result.current.response).toBeNull()
+    expect(result.current.error).toBe(tooLarge.message)
+    expect(result.current.error).not.toContain('could not be read')
+    // The transport's status + error_code ride along, so the page can tell
+    // the named 413 from every other failure.
+    expect(result.current.errorStatus).toBe(413)
+    expect(result.current.errorCode).toBe('RUN_TOO_LARGE')
     expect(result.current.loading).toBe(false)
   })
 
