@@ -96,7 +96,9 @@
 //! The three new hard reason codes — [`ReasonCode::DiseaseNotMatched`],
 //! [`ReasonCode::TreatmentNotMatched`], [`ReasonCode::OutcomeNotMatched`] —
 //! are pushed in that order, BEFORE the marker/schedule reasons, and make the
-//! verdict `cannot_run`. An answer id outside the catalogue's `filter_options`
+//! verdict `cannot_run`. A method is also offered under a choice by the
+//! outputs it declares (see [`serves_group`]). An answer id outside the
+//! catalogue's `filter_options`
 //! is [`MethodFilterError`] (the HTTP surface's `422 UNKNOWN_DISEASE_GROUP` /
 //! `UNKNOWN_TREATMENT_CLASS`), never a silent "any". The in-process seams
 //! ([`eligibility`], [`eligibility_ignoring_filters`]) never apply the answers:
@@ -117,6 +119,7 @@ use regex::Regex;
 
 use crate::modules::execution_engine::envmanifest::{EnvArch, EnvManifest};
 use crate::modules::execution_engine::marker_rank::{self, PlanRefusal};
+use crate::modules::execution_engine::predictions::declares;
 use crate::modules::method_catalogue::calibration;
 use crate::modules::method_catalogue::estimate::host_cpus;
 use crate::modules::method_list::MethodList;
@@ -124,8 +127,8 @@ use crate::modules::method_catalogue::types::{
     Catalogue, CovariateMode, Coverage, DiseaseScope, EligibilityRequest, EligibilityResponse,
     EligibilityStatus, FileOutcomes, InventoryEligibilityRequest, InventoryMarker, MarkerKind,
     MatchMode,
-    Method, MethodEligibility, MinDraws, MissingGroup, MissingMarker, PreviewEligibilityRequest,
-    Reason, ReasonCode, RequiredMarker, RequiredMarkers, MethodFilters, FilterOptions,
+    Method, MethodEligibility, MinDraws, MissingGroup, MissingMarker, MethodFilters, MethodGroup,
+    PreviewEligibilityRequest, Reason, ReasonCode, RequiredMarker, RequiredMarkers, FilterOptions,
     StandardId, TreatmentConfidence, TimingQuality, UnitFamily, VocabularyMarker,
     DEFAULT_ESTIMATE_CPUS,
 };
@@ -335,6 +338,56 @@ fn validate_answers_in(
     Ok(())
 }
 
+/// Whether a declared output is a survival-probability column of the closed
+/// vocabulary: `p_progression_H*` / `p_death_H*` (the wildcard forms) or
+/// `p_progression_H<digits>` / `p_death_H<digits>` (one concrete horizon).
+/// The prefix alone is not the vocabulary, and a later syllable — say a
+/// made-up `p_death_Hazard` — is NOT a survival-probability output even
+/// though it shares the prefix (the raw `starts_with` check would have
+/// matched it).
+fn is_survival_probability_output(output: &str) -> bool {
+    ["p_progression_H", "p_death_H"].iter().any(|prefix| match output.strip_prefix(prefix) {
+        Some("*") => true,
+        Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    })
+}
+
+/// Whether a method is offered under a "what to predict" choice: a method is
+/// offered under a choice when its own group is that choice OR it declares an
+/// output that serves the choice.
+///
+/// The rule table over `m.own_outputs` (the closed vocabulary
+/// `risk | risk_<x> | call | p_progression_H<h> | p_death_H<h> |
+/// p_no_response | p_progressive_disease`, with the catalogue's
+/// `p_progression_H*` / `p_death_H*` wildcard forms):
+///
+/// - [`MethodGroup::ResponseProbability`]: group match OR a `p_no_response`
+///   / `p_progressive_disease` output;
+/// - [`MethodGroup::StaticRisk`]: group match OR any survival-probability
+///   output ([`is_survival_probability_output`]) — a survival-probability
+///   output is a static-risk output;
+/// - [`MethodGroup::DynamicRisk`]: group match ONLY (no output tells what
+///   makes a model dynamic);
+/// - [`MethodGroup::ResponseCall`]: group match OR a `call` output (a
+///   declared `call` is a yes/no answer about the treatment failing).
+fn serves_group(m: &Method, group: MethodGroup) -> bool {
+    if m.group == group {
+        return true;
+    }
+    match group {
+        MethodGroup::ResponseProbability => {
+            declares(&m.own_outputs, "p_no_response")
+                || declares(&m.own_outputs, "p_progressive_disease")
+        }
+        MethodGroup::StaticRisk => {
+            m.own_outputs.iter().any(|o| is_survival_probability_output(o))
+        }
+        MethodGroup::DynamicRisk => false,
+        MethodGroup::ResponseCall => declares(&m.own_outputs, "call"),
+    }
+}
+
 /// The method-filter reasons of one method, in the fixed order disease →
 /// treatment → outcome (before every marker/schedule reason), with the
 /// per-code params. Empty when the answers fit or are absent. The answers
@@ -383,7 +436,7 @@ fn filter_reasons(
         }
     }
     if let Some(group) = answers.method_group {
-        if m.group != group {
+        if !serves_group(m, group) {
             reasons.push(Reason {
                 code: ReasonCode::OutcomeNotMatched,
                 params: BTreeMap::from([
@@ -1442,10 +1495,11 @@ fn inventory_method(
         // the app's measured-time calibration (R2-3 — a method the app has
         // already run estimates with its own measured per-fold seconds). The
         // request's `mode` is threaded through too (crosschecked-chances):
-        // a learning run's row for a method that learns carries the
-        // cross-check time factor, so the "Fast only" preset and the row's
-        // time read ONE number — the estimate engine never duplicates the
-        // multiplication in the UI.
+        // a learning run's row for a method that learns AND returns its own
+        // chance carries the cross-check time factor (a fitted score-only or
+        // fixed-rule method keeps today's number), so the "Fast only" preset
+        // and the row's time read ONE number — the estimate engine never
+        // duplicates the multiplication in the UI.
         estimated_seconds: calibration::calibrated_estimate_seconds_for_mode(
             m,
             inv.patients,
@@ -3726,11 +3780,16 @@ mod tests {
     /// train mode — a learner at a 30 s base becomes 120 s (over the 60 s
     /// ceiling, so it drops out of Fast on a learning run), a fixed-rule
     /// method stays 30 s, and an absent mode is today's number. The factor is
-    /// applied HERE (server-side), never in the UI.
+    /// applied HERE (server-side), never in the UI. The factor belongs to a
+    /// `fitted` method that returns its own chance, so the fixture declares
+    /// one (`method_json`'s `own_outputs` defaults to []): a fitted
+    /// score-only method keeps today's number on a learning run, and the 120 s
+    /// expectation below is the own-chance case.
     #[test]
     fn inventory_rows_carry_the_crosscheck_factor_in_train_mode() {
         let learner = method_json("fx-learner", &[
             ("fitted", serde_json::json!(true)),
+            ("own_outputs", serde_json::json!(["risk", "p_death_H*"])),
             ("timing", serde_json::json!({
                 "base_seconds_per_fold": 30.0, "benchmarked_units": 1, "quality": "measured"})),
         ]);
@@ -4535,8 +4594,10 @@ mod tests {
         assert_eq!(v.status, EligibilityStatus::CanRun, "empty ticks = any");
     }
 
-    /// What to predict: the method's group is the only discriminator; a
-    /// mismatch is `OUTCOME_NOT_MATCHED` naming both groups.
+    /// What to predict: with no declared outputs (no probability output and
+    /// no `call`), the method's group is the only discriminator; a mismatch
+    /// is `OUTCOME_NOT_MATCHED` naming both groups (the output widening of
+    /// [`serves_group`] has its own tests below).
     #[test]
     fn outcome_matches_only_the_answered_group() {
         let m = method_json("fx-call", &[]); // group: response-call
@@ -4564,6 +4625,435 @@ mod tests {
         let r = v.reasons.iter().find(|r| r.code == ReasonCode::OutcomeNotMatched).expect("reason");
         assert_eq!(r.params["predicts"], serde_json::json!("response-call"));
         assert_eq!(r.params["answer"], serde_json::json!("static-risk"));
+    }
+
+    /// A method is offered under its OWN group for every group (the
+    /// group-match arm of [`serves_group`] — the output rules only widen).
+    #[test]
+    fn own_group_method_is_offered_under_its_own_choice() {
+        for (group, wire, label) in [
+            (MethodGroup::ResponseCall, "response-call", "Response call"),
+            (MethodGroup::ResponseProbability, "response-probability", "Response probability"),
+            (MethodGroup::StaticRisk, "static-risk", "Static risk"),
+            (MethodGroup::DynamicRisk, "dynamic-risk", "Dynamic risk"),
+        ] {
+            let id = format!("fx-own-{wire}");
+            let m = method_json(&id, &[
+                ("group", serde_json::json!(wire)),
+                ("group_label", serde_json::json!(label)),
+            ]);
+            let cat = one_method_catalogue(m);
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                &id,
+            );
+            assert_eq!(v.status, EligibilityStatus::CanRun, "{group:?} is offered under itself");
+            assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
+    /// A static-risk method declaring `p_no_response` is offered under
+    /// ResponseProbability, AND under its own group.
+    #[test]
+    fn static_risk_declaring_p_no_response_serves_response_probability() {
+        let m = method_json("fx-sr-pr", &[
+            ("group", serde_json::json!("static-risk")),
+            ("group_label", serde_json::json!("Static risk")),
+            ("own_outputs", serde_json::json!(["risk", "p_no_response"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        for (group, status) in [
+            (MethodGroup::StaticRisk, EligibilityStatus::CanRun),
+            (MethodGroup::ResponseProbability, EligibilityStatus::CanRun),
+        ] {
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                "fx-sr-pr",
+            );
+            assert_eq!(v.status, status, "offered under {group:?}");
+            assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
+    /// A static-risk method declaring `p_progressive_disease` is offered under
+    /// ResponseProbability (the response-probability output serves the
+    /// choice), AND under its own group.
+    #[test]
+    fn static_risk_declaring_p_progressive_disease_serves_response_probability() {
+        let m = method_json("fx-sr-pd", &[
+            ("group", serde_json::json!("static-risk")),
+            ("group_label", serde_json::json!("Static risk")),
+            ("own_outputs", serde_json::json!(["risk", "p_progressive_disease"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        for (group, status) in [
+            (MethodGroup::StaticRisk, EligibilityStatus::CanRun),
+            (MethodGroup::ResponseProbability, EligibilityStatus::CanRun),
+        ] {
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                "fx-sr-pd",
+            );
+            assert_eq!(v.status, status, "offered under {group:?}");
+            assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
+    /// A response-probability method declaring a `p_progression_H*` /
+    /// `p_death_H*` output is offered under StaticRisk (declared survival
+    /// probabilities serve static-risk choices), and still under its own
+    /// group. Both the wildcard form and a concrete-horizon form are
+    /// exercised.
+    #[test]
+    fn response_probability_method_declaring_survival_p_serves_static_risk() {
+        for (output, id) in [
+            ("p_progression_H*", "fx-rp-prog-wild"),
+            ("p_death_H*", "fx-rp-death-wild"),
+            ("p_progression_H238", "fx-rp-prog-238"),
+            ("p_death_H238", "fx-rp-death-238"),
+        ] {
+            let m = method_json(id, &[
+                ("group", serde_json::json!("response-probability")),
+                ("group_label", serde_json::json!("Response probability")),
+                ("own_outputs", serde_json::json!(["risk", output])),
+            ]);
+            let cat = one_method_catalogue(m);
+            for (group, status) in [
+                (MethodGroup::ResponseProbability, EligibilityStatus::CanRun),
+                (MethodGroup::StaticRisk, EligibilityStatus::CanRun),
+            ] {
+                let v = preview_verdict_of(
+                    &cat,
+                    &filter_preview(MethodFilters {
+                        method_group: Some(group),
+                        ..Default::default()
+                    }),
+                    id,
+                );
+                assert_eq!(v.status, status, "{output}: offered under {group:?}");
+                assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+            }
+        }
+    }
+
+    /// A made-up `…_Hazard` output is NOT a survival-probability output: the
+    /// vocabulary is `p_progression_H*` / `p_death_H*` or
+    /// `p_progression_H<digits>` / `p_death_H<digits>`, so a response-
+    /// probability method declaring `p_death_Hazard` (or its progression
+    /// twin) is NOT offered under StaticRisk (the raw `starts_with` check
+    /// would have matched the shared prefix).
+    #[test]
+    fn made_up_hazard_suffix_does_not_serve_static_risk() {
+        for (output, id) in [
+            ("p_death_Hazard", "fx-rp-death-hazard"),
+            ("p_progression_Hazard", "fx-rp-prog-hazard"),
+        ] {
+            let m = method_json(id, &[
+                ("group", serde_json::json!("response-probability")),
+                ("group_label", serde_json::json!("Response probability")),
+                ("own_outputs", serde_json::json!(["risk", output])),
+            ]);
+            let cat = one_method_catalogue(m);
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(MethodGroup::StaticRisk),
+                    ..Default::default()
+                }),
+                id,
+            );
+            assert_eq!(
+                v.status,
+                EligibilityStatus::CannotRun,
+                "{output} is not a survival-probability output"
+            );
+            assert!(code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
+    /// A dynamic-risk method declaring `p_death_H*` is offered under
+    /// StaticRisk (the survival-probability output serves the static-risk
+    /// choice even though the method itself is dynamic).
+    #[test]
+    fn dynamic_risk_declaring_death_p_serves_static_risk() {
+        let m = method_json("fx-dr-sr", &[
+            ("group", serde_json::json!("dynamic-risk")),
+            ("group_label", serde_json::json!("Dynamic risk")),
+            ("own_outputs", serde_json::json!(["risk", "p_death_H*"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        for (group, status) in [
+            (MethodGroup::DynamicRisk, EligibilityStatus::CanRun),
+            (MethodGroup::StaticRisk, EligibilityStatus::CanRun),
+        ] {
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                "fx-dr-sr",
+            );
+            assert_eq!(v.status, status, "offered under {group:?}");
+            assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
+    /// A dynamic-risk method is NOT offered under ResponseProbability unless
+    /// it declares a response-probability output (`p_no_response` /
+    /// `p_progressive_disease`) — a survival output never serves that choice.
+    #[test]
+    fn dynamic_risk_not_offered_under_response_probability_unless_p_no_response() {
+        let cat = one_method_catalogue(method_json("fx-dr-nowide", &[
+            ("group", serde_json::json!("dynamic-risk")),
+            ("group_label", serde_json::json!("Dynamic risk")),
+            ("own_outputs", serde_json::json!(["risk", "p_death_H238"])),
+        ]));
+        let v = preview_verdict_of(
+            &cat,
+            &filter_preview(MethodFilters {
+                method_group: Some(MethodGroup::ResponseProbability),
+                ..Default::default()
+            }),
+            "fx-dr-nowide",
+        );
+        assert_eq!(v.status, EligibilityStatus::CannotRun);
+        assert!(code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+
+        let cat = one_method_catalogue(method_json("fx-dr-pr", &[
+            ("group", serde_json::json!("dynamic-risk")),
+            ("group_label", serde_json::json!("Dynamic risk")),
+            ("own_outputs", serde_json::json!(["risk", "p_no_response"])),
+        ]));
+        let v = preview_verdict_of(
+            &cat,
+            &filter_preview(MethodFilters {
+                method_group: Some(MethodGroup::ResponseProbability),
+                ..Default::default()
+            }),
+            "fx-dr-pr",
+        );
+        assert_eq!(v.status, EligibilityStatus::CanRun, "p_no_response serves the choice");
+        assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+    }
+
+    /// A score-only method (`own_outputs ["risk"]`) is offered ONLY under its
+    /// own group; under another choice it is left out with an
+    /// `OUTCOME_NOT_MATCHED` naming its group as `predicts` and the choice as
+    /// `answer`.
+    #[test]
+    fn score_only_method_is_offered_only_under_its_own_group() {
+        let m = method_json("fx-score-only", &[
+            ("group", serde_json::json!("dynamic-risk")),
+            ("group_label", serde_json::json!("Dynamic risk")),
+            ("own_outputs", serde_json::json!(["risk"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        let v = preview_verdict_of(
+            &cat,
+            &filter_preview(MethodFilters {
+                method_group: Some(MethodGroup::DynamicRisk),
+                ..Default::default()
+            }),
+            "fx-score-only",
+        );
+        assert_eq!(v.status, EligibilityStatus::CanRun);
+        for (group, wire) in [
+            (MethodGroup::ResponseProbability, "response-probability"),
+            (MethodGroup::StaticRisk, "static-risk"),
+            (MethodGroup::ResponseCall, "response-call"),
+        ] {
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                "fx-score-only",
+            );
+            assert_eq!(v.status, EligibilityStatus::CannotRun, "not offered under {group:?}");
+            let r = v
+                .reasons
+                .iter()
+                .find(|r| r.code == ReasonCode::OutcomeNotMatched)
+                .expect("outcome reason");
+            assert_eq!(r.params["predicts"], serde_json::json!("dynamic-risk"));
+            assert_eq!(r.params["answer"], serde_json::json!(wire));
+        }
+    }
+
+    /// DynamicRisk is never widened: a static-risk method declaring
+    /// `p_death_H*` is NOT offered under DynamicRisk (no output tells
+    /// dynamic from static — the choice is group-only).
+    #[test]
+    fn dynamic_risk_is_never_widened_by_outputs() {
+        let m = method_json("fx-sr-dr", &[
+            ("group", serde_json::json!("static-risk")),
+            ("group_label", serde_json::json!("Static risk")),
+            ("own_outputs", serde_json::json!(["risk", "p_death_H*"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        let v = preview_verdict_of(
+            &cat,
+            &filter_preview(MethodFilters {
+                method_group: Some(MethodGroup::DynamicRisk),
+                ..Default::default()
+            }),
+            "fx-sr-dr",
+        );
+        assert_eq!(v.status, EligibilityStatus::CannotRun);
+        assert!(code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        // The same method IS offered under StaticRisk (its original choice).
+        let v = preview_verdict_of(
+            &cat,
+            &filter_preview(MethodFilters {
+                method_group: Some(MethodGroup::StaticRisk),
+                ..Default::default()
+            }),
+            "fx-sr-dr",
+        );
+        assert_eq!(v.status, EligibilityStatus::CanRun);
+    }
+
+    /// A static-risk method declaring `call` is offered under ResponseCall
+    /// (a declared `call` is a yes/no answer about the treatment failing),
+    /// AND under its own group.
+    #[test]
+    fn static_risk_declaring_call_serves_response_call() {
+        let m = method_json("fx-sr-rc", &[
+            ("group", serde_json::json!("static-risk")),
+            ("group_label", serde_json::json!("Static risk")),
+            ("own_outputs", serde_json::json!(["risk", "call"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        for (group, status) in [
+            (MethodGroup::StaticRisk, EligibilityStatus::CanRun),
+            (MethodGroup::ResponseCall, EligibilityStatus::CanRun),
+        ] {
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                "fx-sr-rc",
+            );
+            assert_eq!(v.status, status, "offered under {group:?}");
+            assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
+    /// A dynamic-risk method declaring `call` is offered under ResponseCall
+    /// too (the `call` output serves the choice regardless of the method's
+    /// own group), AND under its own group.
+    #[test]
+    fn dynamic_risk_declaring_call_serves_response_call() {
+        let m = method_json("fx-dr-rc", &[
+            ("group", serde_json::json!("dynamic-risk")),
+            ("group_label", serde_json::json!("Dynamic risk")),
+            ("own_outputs", serde_json::json!(["risk", "call"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        for (group, status) in [
+            (MethodGroup::DynamicRisk, EligibilityStatus::CanRun),
+            (MethodGroup::ResponseCall, EligibilityStatus::CanRun),
+        ] {
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                "fx-dr-rc",
+            );
+            assert_eq!(v.status, status, "offered under {group:?}");
+            assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
+    /// A response-probability method declaring `call` is offered under
+    /// ResponseCall (and still under its own group).
+    #[test]
+    fn response_probability_declaring_call_serves_response_call() {
+        let m = method_json("fx-rp-rc", &[
+            ("group", serde_json::json!("response-probability")),
+            ("group_label", serde_json::json!("Response probability")),
+            ("own_outputs", serde_json::json!(["risk", "call"])),
+        ]);
+        let cat = one_method_catalogue(m);
+        for (group, status) in [
+            (MethodGroup::ResponseProbability, EligibilityStatus::CanRun),
+            (MethodGroup::ResponseCall, EligibilityStatus::CanRun),
+        ] {
+            let v = preview_verdict_of(
+                &cat,
+                &filter_preview(MethodFilters {
+                    method_group: Some(group),
+                    ..Default::default()
+                }),
+                "fx-rp-rc",
+            );
+            assert_eq!(v.status, status, "offered under {group:?}");
+            assert!(!code_names(&v).contains(&ReasonCode::OutcomeNotMatched));
+        }
+    }
+
+    /// The output widening over the SHIPPED catalogue: with the answers set
+    /// to only `method_group`, how many of the RUNNABLE methods are offered
+    /// under each choice, what the group-alone count is, and that the pure
+    /// rule ([`serves_group`]) and the engine verdicts agree. The counts are
+    /// pinned AND derived (a catalogue drift in either direction fails); the
+    /// ResponseCall offered count (241) includes the runnable methods
+    /// declaring a `call` output, while its group-alone count stays 172.
+    #[test]
+    fn embedded_catalogue_offered_counts_per_choice() {
+        let cat = &crate::modules::method_list::builtin().catalogue;
+        let runnable: Vec<&Method> = cat.methods.iter().filter(|m| m.runnable).collect();
+        assert_eq!(runnable.len(), 359, "the shipped catalogue's runnable rows");
+        let choices = [
+            (MethodGroup::ResponseCall, 241, 172),
+            (MethodGroup::ResponseProbability, 33, 32),
+            (MethodGroup::StaticRisk, 146, 106),
+            (MethodGroup::DynamicRisk, 49, 49),
+        ];
+        for (group, offered, group_alone) in choices {
+            let by_rule = runnable
+                .iter()
+                .filter(|m| serves_group(m, group))
+                .count();
+            assert_eq!(by_rule, offered, "serves_group over the shipped catalogue: {group:?}");
+            let resp = eligibility_for(
+                cat,
+                &EligibilityRequest::Preview {
+                    preview: filter_preview(MethodFilters {
+                        method_group: Some(group),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .expect("the shipped vocabulary accepts the group answer");
+            assert_eq!(resp.methods.len(), runnable.len(), "every runnable method has a verdict");
+            let engine_offered = resp
+                .methods
+                .iter()
+                .filter(|m| !m.reasons.iter().any(|r| r.code == ReasonCode::OutcomeNotMatched))
+                .count();
+            assert_eq!(engine_offered, offered, "engine offered under {group:?}");
+            let alone = runnable.iter().filter(|m| m.group == group).count();
+            assert_eq!(alone, group_alone, "group-alone under {group:?}");
+        }
     }
 
     /// An unknown disease or treatment id is an ERROR — never a silent "any"

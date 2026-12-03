@@ -26,15 +26,19 @@
 //!
 //! ## The cross-check factor (crosschecked-chances)
 //!
-//! A learning run cross-checks its chances: a method that learns runs its
-//! fit FOUR times in total — once on all patients, then three more times on
-//! a fold's training part (one fit + predict per fold, each on ~2/3 of the
-//! cohort), so its UNCALIBRATED estimate is about four times a single
-//! fit+predict — [`CROSSCHECK_TIME_FACTOR`]. The app measured 4.1x and 4.4x
-//! on own-probability learners (their fit is ~1 s and the extra is mostly the
-//! three extra container starts); score-only learners already ran the folds
-//! before and are unchanged — a measured value is never factor-multiplied.
-//! Two rules keep measured numbers honest:
+//! A learning run cross-checks its chances: a method that learns AND returns
+//! its OWN chance (an `own_outputs` entry starting with `p_` —
+//! [`returns_own_chance`]) runs its fit FOUR times in total — once on all
+//! patients, then three more times on a fold's training part (one fit +
+//! predict per fold, each on ~2/3 of the cohort), so its UNCALIBRATED
+//! estimate is about four times a single fit+predict —
+//! [`CROSSCHECK_TIME_FACTOR`]. The app measured 4.1x and 4.4x on
+//! own-probability learners (their fit is ~1 s and the extra is mostly the
+//! three extra container starts); a fitted score-only learner (a `risk` /
+//! `risk_*` score, no own chance) already ran the folds before — the
+//! cross-check has nothing of ITS to verify — and takes about as long as
+//! before, so it gets NO factor (a measured value is never factor-multiplied
+//! either way). Two rules keep measured numbers honest:
 //!
 //! - A measured sample already includes the folds that ran when it was
 //!   recorded, so a calibrated value is NEVER factor-multiplied again (the
@@ -43,14 +47,17 @@
 //!   one-fit cost for methods that then ran no folds at all (the
 //!   own-probability learners: `fitted` with no conversion need). They are
 //!   kept in the store (never deleted) but marked `crosschecked: false`, and
-//!   a train-mode median for a `fitted` method uses the TAGGED samples only —
-//!   an untagged sample for a method whose run cost has since changed must
-//!   not drag the median down. The estimate engine cannot tell from the
-//!   catalogue whether a particular run needed a conversion (that depends on
-//!   the file's outcomes), so it treats EVERY `fitted` method that way in
-//!   train mode — the safe side: an untagged measured value for a method
-//!   whose cost did not change is dropped, and the generated base × 4 takes
-//!   over instead.
+//!   a train-mode median for such a method (a `fitted` method that returns
+//!   its own chance) uses the TAGGED samples only — an untagged sample for a
+//!   method whose run cost has since changed must not drag the median down.
+//!   The estimate engine cannot tell from the catalogue whether a particular
+//!   run needed a conversion (that depends on the file's outcomes), so it
+//!   treats every such method that way in train mode — the safe side: an
+//!   untagged measured value for a method whose cost did not change is
+//!   dropped, and the generated base × 4 takes over instead. A fitted
+//!   score-only learner and every fixed-rule method never factor: their
+//!   train-mode number is today's calibrated base (`reference_seconds_of`,
+//!   tagged and untagged alike) just as before.
 //!
 //! ## Who feeds it
 //!
@@ -82,16 +89,33 @@ use crate::modules::method_catalogue::eligibility::{REFERENCE_CPUS, REFERENCE_PA
 use crate::modules::method_catalogue::types::{EstimateMode, Method, TimingQuality};
 
 /// The cross-check's time factor for a learning run: a method that learns
-/// from the cohort runs its fit FOUR times in total — once on all patients,
-/// then [`CROSS_FIT_FOLDS`](crate::modules::execution_engine::predictions::CROSS_FIT_FOLDS)
+/// from the cohort AND returns its own chance ([`returns_own_chance`]) runs
+/// its fit FOUR times in total — once on all patients, then
+/// [`CROSS_FIT_FOLDS`](crate::modules::execution_engine::predictions::CROSS_FIT_FOLDS)
 /// more times, one fit + predict per fold on ~2/3 of the data, to check its
 /// chances — so its uncalibrated estimate is about 4x the single fit+predict
 /// in total (measured 4.1x and 4.4x on own-probability learners whose fit is
 /// ~1 s; the extra is mostly the three extra container starts). Applied ONLY
-/// to the generated-base estimate of a `fitted` method in
-/// [`EstimateMode::Train`]: a measured sample already includes the folds that
-/// ran when it was recorded, so a calibrated value is never multiplied again.
+/// to the generated-base estimate of a `fitted` method that returns its own
+/// chance in [`EstimateMode::Train`]: a measured sample already includes the
+/// folds that ran when it was recorded, so a calibrated value is never
+/// multiplied again, and a fitted score-only method (no own chance) and
+/// every fixed-rule method are unchanged (the score-only learners already ran
+/// the folds before — ~1.0x — and fixed rules never fit).
 pub const CROSSCHECK_TIME_FACTOR: f64 = 4.0;
+
+/// Whether the method returns its OWN chance (a probability column): one of
+/// its `own_outputs` entries starts with `p_` (e.g. `p_death_H*`,
+/// `p_no_response`). This is what the cross-check verifies — a learning run
+/// re-fits such a method on each fold and reports the FOLD's chance, so its
+/// run cost is about [`CROSSCHECK_TIME_FACTOR`]× a single fit+predict. A
+/// method that returns only a score (`risk` / `risk_*`) is also fitted, but
+/// its score was already cross-checked by the folds before the cross-check
+/// was added — the app measured it at ~1.0x — so the factor applies to a
+/// `fitted` method ONLY when this predicate holds ([`calibrated_estimate_seconds_for_mode`]).
+pub fn returns_own_chance(method: &Method) -> bool {
+    method.own_outputs.iter().any(|o| o.starts_with("p_"))
+}
 
 /// One measured method run, as the estimate engine needs it (the repository
 /// row's facts — see the `txr_timing_samples` migration).
@@ -105,10 +129,10 @@ pub struct TimingSample {
     /// The run's detected CPU count.
     pub cpus: u32,
     /// Whether the measured run INCLUDED the cross-check folds (a train-mode
-    /// `fitted` method after the cross-check — its seconds already carry the
-    /// three extra fits). Samples recorded before the change are `false`:
-    /// they measured the old one-fit cost, and a train-mode median for a
-    /// method that learns must not mix them in.
+    /// `fitted` method that returns its own chance after the cross-check —
+    /// its seconds already carry the three extra fits). Samples recorded
+    /// before the change are `false`: they measured the old one-fit cost, and
+    /// a train-mode median for such a method must not mix them in.
     pub crosschecked: bool,
 }
 
@@ -186,10 +210,11 @@ impl TimingCalibration {
 
     /// The method's measured reference seconds over the samples that
     /// INCLUDED the cross-check folds only (the train-mode median for a
-    /// method that learns — see the module doc). `None` when the method has
-    /// no such sample: the measured evidence predates the cross-check, and
-    /// the train mode falls back to the generated base ×
-    /// [`CROSSCHECK_TIME_FACTOR`] instead of trusting an old one-fit number.
+    /// `fitted` method that returns its own chance — see the module doc).
+    /// `None` when the method has no such sample: the measured evidence
+    /// predates the cross-check, and the train mode falls back to the
+    /// generated base × [`CROSSCHECK_TIME_FACTOR`] instead of trusting an old
+    /// one-fit number.
     pub fn crosschecked_reference_seconds_of(&self, method_id: &str) -> Option<f64> {
         median_of(
             self.samples
@@ -243,13 +268,16 @@ pub fn calibrated_estimate_seconds_for(
 /// - `None` or [`EstimateMode::Reuse`] — exactly [`calibrated_estimate_seconds_for`]
 ///   (the pre-cross-check numbers; a reuse run predicts with the saved model
 ///   and fits nothing).
-/// - [`EstimateMode::Train`] — a learning run. A `fitted` method is
-///   cross-fitted: its measured median takes the CROSS-CHECKED samples only
-///   (a measured value already includes the folds — never factor a
-///   measurement), and with no such sample the generated base carries
-///   [`CROSSCHECK_TIME_FACTOR`]. A fixed-rule method is unchanged (its run
-///   cost did not change; the conversion cross-check is local arithmetic,
-///   no extra container call).
+/// - [`EstimateMode::Train`] — a learning run. A `fitted` method that returns
+///   its OWN chance ([`returns_own_chance`]) is cross-fitted: its measured
+///   median takes the CROSS-CHECKED samples only (a measured value already
+///   includes the folds — never factor a measurement), and with no such
+///   sample the generated base carries [`CROSSCHECK_TIME_FACTOR`]. Every
+///   other method is unchanged (today's calibrated base, no factor): a
+///   fixed-rule method costs the same (the conversion cross-check is local
+///   arithmetic, no extra container call), and a fitted score-only method
+///   already ran the folds before the cross-check (~1.0x) — the app measured
+///   the factor's 4 on own-probability learners only.
 pub fn calibrated_estimate_seconds_for_mode(
     method: &Method,
     patients: u32,
@@ -262,12 +290,13 @@ pub fn calibrated_estimate_seconds_for_mode(
             calibrated_estimate_seconds_for(method, patients, cpus, calibration)
         }
         Some(EstimateMode::Train) => {
-            if method.fitted {
-                // A learning method's fitted runs after the cross-check
-                // include the folds — a measured value is the real total,
-                // never factor-multiplied again. Only the tagged samples
-                // count (an untagged one measured the old one-fit cost);
-                // with no tagged sample the generated base carries the factor.
+            if method.fitted && returns_own_chance(method) {
+                // An own-chance learning method's fitted runs after the
+                // cross-check include the folds — a measured value is the
+                // real total, never factor-multiplied again. Only the tagged
+                // samples count (an untagged one measured the old one-fit
+                // cost); with no tagged sample the generated base carries
+                // the factor.
                 match calibration.crosschecked_reference_seconds_of(&method.id) {
                     Some(seconds) => scaled_seconds(seconds, patients, cpus),
                     None => scaled_seconds(
@@ -277,9 +306,11 @@ pub fn calibrated_estimate_seconds_for_mode(
                     ),
                 }
             } else {
-                // A fixed-rule method's run cost never changed (no fold
-                // calls; the conversion cross-check is local arithmetic) —
-                // today's calibrated base, no factor.
+                // A fitted score-only method ran the folds before (its score
+                // is what the folds verify, and they were already there
+                // before the cross-check) and a fixed-rule method's run cost
+                // never changed (no fold calls; the conversion cross-check is
+                // local arithmetic) — today's calibrated base, no factor.
                 let base = calibration
                     .reference_seconds_of(&method.id)
                     .unwrap_or(method.timing.base_seconds_per_fold);
@@ -307,12 +338,15 @@ pub fn calibrated_estimate_quality_for(
 /// The estimate's honest quality with the calibration AND the run's mode
 /// applied (the same sample selection as
 /// [`calibrated_estimate_seconds_for_mode`]): a train-mode `fitted` method
-/// is only "measured" when a CROSS-CHECKED sample backs the number — an
-/// untagged (pre-cross-check) measurement is not the run's cost and must not
-/// wear the measured label. Without a cross-checked sample the seconds are
-/// the generated base × [`CROSSCHECK_TIME_FACTOR`] — a GENERATED number, so
-/// the quality reads `estimate` even when the benchmark's own per-fold fact
-/// is `measured` (the benchmark never measured the ×4 run).
+/// that returns its own chance ([`returns_own_chance`]) is only "measured"
+/// when a CROSS-CHECKED sample backs the number — an untagged
+/// (pre-cross-check) measurement is not the run's cost and must not wear the
+/// measured label. Without a cross-checked sample the seconds are the
+/// generated base × [`CROSSCHECK_TIME_FACTOR`] — a GENERATED number, so the
+/// quality reads `estimate` even when the benchmark's own per-fold fact is
+/// `measured` (the benchmark never measured the ×4 run). Every other method
+/// (fixed rule, or fitted score-only) keeps [`calibrated_estimate_quality_for`]'s
+/// verdict — its number is today's calibrated one, factor-free.
 pub fn calibrated_estimate_quality_for_mode(
     method: &Method,
     calibration: &TimingCalibration,
@@ -321,7 +355,7 @@ pub fn calibrated_estimate_quality_for_mode(
     match mode {
         None | Some(EstimateMode::Reuse) => calibrated_estimate_quality_for(method, calibration),
         Some(EstimateMode::Train) => {
-            if method.fitted {
+            if method.fitted && returns_own_chance(method) {
                 if calibration.crosschecked_reference_seconds_of(&method.id).is_some() {
                     TimingQuality::Measured
                 } else {

@@ -28,10 +28,11 @@
 //!
 //! The request's optional `mode` is the ONE input the run kind adds (absent =
 //! today's numbers, old callers unchanged): a LEARNING run (mode `train`)
-//! cross-checks its chances — a method that learns runs its fit four times,
-//! once on all patients and three more times on a fold's training part (one
-//! fit + predict per fold, each on ~2/3 of the cohort), so its estimate is
-//! about 4× a single fit+predict — [`calibration::CROSSCHECK_TIME_FACTOR`]
+//! cross-checks its chances — a method that learns AND returns its OWN chance
+//! (a `p_` output — [`calibration::returns_own_chance`]) runs its fit four
+//! times, once on all patients and three more times on a fold's training part
+//! (one fit + predict per fold, each on ~2/3 of the cohort), so its estimate
+//! is about 4× a single fit+predict — [`calibration::CROSSCHECK_TIME_FACTOR`]
 //! applied to the generated (unmeasured) base. The factor is applied ONCE,
 //! here, to the method's seconds; the eligibility rows use the SAME
 //! mode-aware base ([`calibration::calibrated_estimate_seconds_for_mode`]), so
@@ -39,10 +40,12 @@
 //! The engine's create-time/lane-change estimates follow the run's own mode
 //! ([`crate::modules::execution_engine::orchestrator`]'s `compute_estimate` /
 //! `recompute_run_estimate`). A measured (calibrated) value is NEVER factored
-//! again — the seconds the app measured already include the folds that ran
-//! (score-only learners ran them before the cross-check too, so their cost is
-//! unchanged; the factor's 4 came from measuring own-probability learners at
-//! 4.1x and 4.4x).
+//! again — the seconds the app measured already include the folds that ran.
+//! A fitted method that returns only a score (no own chance) gets NO factor
+//! either: it already ran the folds before the cross-check, so its cost is
+//! ~1.0x (the factor's 4 came from measuring own-probability learners at 4.1x
+//! and 4.4x), and a fixed-rule method never factors — every such method keeps
+//! today's calibrated base.
 //!
 //! ## The schedule total
 //!
@@ -222,9 +225,10 @@ pub fn estimate_for_calibrated(
             id: m.id.clone(),
             // The mode-aware base selection: train mode applies the
             // cross-check factor to the UNCALIBRATED estimate of a method
-            // that learns, and a measured value is used as-is (its folds
-            // are already in the seconds) — see
-            // [`calibration::CROSSCHECK_TIME_FACTOR`].
+            // that learns AND returns its own chance ([`calibration::returns_own_chance`]),
+            // and a measured value is used as-is (its folds are already in
+            // the seconds); every other method keeps today's calibrated
+            // base — see [`calibration::CROSSCHECK_TIME_FACTOR`].
             estimated_seconds: calibration::calibrated_estimate_seconds_for_mode(
                 m,
                 req.patients,
@@ -617,13 +621,18 @@ mod tests {
     #[test]
     fn train_mode_quadruples_only_uncalibrated_learning_methods() {
         use crate::modules::method_catalogue::types::EstimateMode;
-        // crosschecked-chances: on a learning run a method that learns runs
-        // its fit four times (about 4x), a fixed-rule method and reuse mode
-        // keep today's numbers, and an absent mode is exactly today's.
+        // crosschecked-chances: on a learning run a method that learns AND
+        // returns its own chance runs its fit four times (about 4x), a
+        // fixed-rule method and reuse mode keep today's numbers, and an
+        // absent mode is exactly today's.
         // Flip the fitted flag on the learner fixture (method_json defaults
-        // to fitted: false — the loader facts come from the JSON).
+        // to fitted: false — the loader facts come from the JSON) and declare
+        // a `p_` output: the factor applies ONLY to a fitted method that
+        // returns its own chance, and this fixture's 120 s expectation below
+        // is exactly that case (method_json's own_outputs defaults to []).
         let mut learner = method_json("fx-learner", 30.0, "measured", 1);
         learner["fitted"] = serde_json::json!(true);
+        learner["own_outputs"] = serde_json::json!(["risk", "p_death_H*"]);
 
         let cat = catalogue_with(serde_json::json!([learner, method_json("fx-rule", 30.0, "measured", 1)]));
         let train = |ids: &[&str]| {
@@ -682,6 +691,66 @@ mod tests {
         };
         assert_eq!(first.methods[0].estimated_seconds, again.methods[0].estimated_seconds);
         assert_eq!(again.methods[0].estimated_seconds, 120.0);
+    }
+
+    #[test]
+    fn train_mode_factor_applies_only_to_fitted_own_chance_methods() {
+        use crate::modules::method_catalogue::types::EstimateMode;
+        // crosschecked-chances: the factor belongs to a fitted method that
+        // returns its OWN chance (an own_outputs entry starting with `p_`).
+        // A fitted score-only method (own_outputs ["risk"] only) already ran
+        // the folds before the cross-check — the app measured ~1.0x — so a
+        // learning run keeps today's number for it, exactly like reuse; a
+        // fitted method with a p_ output (whatever the outcome's name) is ×4.
+        let mut score_only = method_json("fx-score-learner", 30.0, "measured", 1);
+        score_only["fitted"] = serde_json::json!(true);
+        score_only["own_outputs"] = serde_json::json!(["risk"]);
+        let mut survival_learner = method_json("fx-survival-learner", 30.0, "measured", 1);
+        survival_learner["fitted"] = serde_json::json!(true);
+        survival_learner["own_outputs"] = serde_json::json!(["risk", "p_death_H*"]);
+        let mut response_learner = method_json("fx-response-learner", 30.0, "measured", 1);
+        response_learner["fitted"] = serde_json::json!(true);
+        response_learner["own_outputs"] = serde_json::json!(["risk", "p_no_response"]);
+        let cat = catalogue_with(serde_json::json!([
+            score_only,
+            survival_learner,
+            response_learner
+        ]));
+        let train = |id: &str| {
+            let mut r = req(&[id], 150, Some(4), 3);
+            r.mode = Some(EstimateMode::Train);
+            estimate_for(&cat, &r).unwrap()
+        };
+        let reuse = |id: &str| {
+            let mut r = req(&[id], 150, Some(4), 3);
+            r.mode = Some(EstimateMode::Reuse);
+            estimate_for(&cat, &r).unwrap()
+        };
+        // The score-only learner is NOT multiplied on a learning run — its
+        // number is today's 30 s, the same as a reuse run.
+        let r = train("fx-score-learner");
+        assert_eq!(r.methods[0].estimated_seconds, 30.0, "score-only stays 30 s");
+        assert_eq!(reuse("fx-score-learner").methods[0].estimated_seconds, 30.0);
+        // A p_ output of any outcome name earns the factor: both are ×4.
+        let r = train("fx-survival-learner");
+        assert_eq!(r.methods[0].estimated_seconds, 120.0, "p_death_H* is ×4");
+        let r = train("fx-response-learner");
+        assert_eq!(r.methods[0].estimated_seconds, 120.0, "p_no_response is ×4");
+        // And the quality follows the same predicate: the score-only learner's
+        // 30 s is the generated fact (no cross-check number was made), the
+        // own-chance learners' ×4 numbers are estimates too (no samples).
+        assert_eq!(
+            train("fx-score-learner").methods[0].estimate_quality,
+            TimingQuality::Measured
+        );
+        assert_eq!(
+            train("fx-survival-learner").methods[0].estimate_quality,
+            TimingQuality::Estimate
+        );
+        assert_eq!(
+            train("fx-response-learner").methods[0].estimate_quality,
+            TimingQuality::Estimate
+        );
     }
 
     #[test]
