@@ -505,11 +505,16 @@ impl SandboxSetup {
 /// `stack::build_stacked_bwrap_argv` and comes here — the ONE implementation of
 /// the spawn mechanics, so a hardening change can never reach only one argv
 /// path (INV-5 / TEST-02's no-second-copy proof).
+///
+/// `pin` is the CPU set (from [`super::cpu_pin`]) the child is pinned to; a
+/// `None` or empty slice installs no pin (best-effort: `pin_command` ignores
+/// the `sched_setaffinity` return, so a failed pin never stops a run).
 #[cfg(target_os = "linux")]
 pub(crate) fn spawn_argv_child(
     setup: &SandboxSetup,
     caps: &HardeningCapabilities,
     argv: Vec<String>,
+    pin: Option<&[usize]>,
 ) -> Result<tokio::process::Child, AppError> {
     let mut cmd = Command::new(&caps.bwrap_path);
     cmd.args(&argv);
@@ -517,6 +522,10 @@ pub(crate) fn spawn_argv_child(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
+
+    if let Some(cpus) = pin.filter(|c| !c.is_empty()) {
+        super::cpu_pin::pin_command(&mut cmd, cpus);
+    }
 
     if let Some(pipe) = setup.seccomp_pipe.as_ref() {
         let source_fd = pipe.read_fd();
