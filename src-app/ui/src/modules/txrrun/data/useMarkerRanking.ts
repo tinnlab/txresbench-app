@@ -69,10 +69,16 @@ function errorMessage(err: unknown): string {
 export function useMarkerRanking(request: MarkerRankingRequest | null): UseMarkerRankingResult {
   const key = useMemo(() => (request === null ? null : requestKey(request)), [request])
   const [response, setResponse] = useState<MarkerRankingResponse | null>(null)
-  const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [refresh, setRefresh] = useState(0)
   const epoch = useRef(0)
+  // Derived, never stored: a request is armed (a key exists) and has NO
+  // answer yet ⇒ loading — INCLUDING the very first render, before the
+  // effect below has run. The step-4 plan gate reads this (marker-choice-
+  // leave-out: a visible group's eligibility request must wait for the
+  // ranking, and the first frame is already waiting), and the marker line
+  // shows the waiting text from the first frame instead of a no-line flash.
+  const loading = key !== null && response === null && error === null
 
   useEffect(() => {
     if (key === null) return
@@ -80,7 +86,6 @@ export function useMarkerRanking(request: MarkerRankingRequest | null): UseMarke
     // (the line waits; the eligibility plan is absent until this settles).
     const requestEpoch = (epoch.current += 1)
     setResponse(null)
-    setLoading(true)
     setError(null)
     const timer = setTimeout(() => {
       // The call runs inside a promise tick: a missing/broken client method
@@ -96,16 +101,13 @@ export function useMarkerRanking(request: MarkerRankingRequest | null): UseMarke
           // guard the `[]` reached the plan readers and threw in render).
           if (!isMarkerRankingResponse(answer)) {
             setError('The markers could not be ranked.')
-            setLoading(false)
             return
           }
           setResponse(answer)
-          setLoading(false)
         })
         .catch((err: unknown) => {
           if (epoch.current !== requestEpoch) return
           setError(errorMessage(err))
-          setLoading(false)
         })
     }, MARKER_RANKING_DEBOUNCE_MS)
     return () => {

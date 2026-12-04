@@ -872,12 +872,13 @@ describe('step-3 inventory + marker plan (single-marker-choice round 2)', () => 
     expect(step3MarkerPlan({ mode: 'chosen', marker: 'ctdna_mm' })).toEqual({
       mode: 'chosen',
       marker: 'ctdna_mm',
+      source: 'step3',
     })
-    expect(step3MarkerPlan({ mode: 'leave_out' })).toEqual({ mode: 'leave_out' })
+    expect(step3MarkerPlan({ mode: 'leave_out' })).toEqual({ mode: 'leave_out', source: 'step3' })
   })
 
   it('step3MarkerPlan never carries top/offered/error (step 4 decides the order)', () => {
     const block = step3MarkerPlan({ mode: 'chosen', marker: 'ctdna_mm' }) as PlanBlock
-    expect(Object.keys(block)).toEqual(['mode', 'marker'])
+    expect(Object.keys(block)).toEqual(['mode', 'marker', 'source'])
   })
 })

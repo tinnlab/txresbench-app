@@ -53,6 +53,8 @@ import type {
 import type { ColumnRenameOffer } from '../types'
 import { renamedTable } from '../lib/flow'
 import type { TxrMethodPreset } from '@/modules/txrlist/lib/methodPicker'
+import { mainMarkerKeys } from '@/modules/txrlist/lib/markerPlan'
+import type { SingleMarkerFacts } from '@/modules/txrintake/lib/singleMarker'
 import type { FlowPath } from '@/modules/txrshell/lib/flowSteps'
 
 /** The three file slots of the snapshot (screen C's two, screen N's one). */
@@ -102,6 +104,23 @@ export interface MethodPicks {
   touched: boolean
   /** The preset last applied, so the picker shows it pressed again on return. */
   preset: TxrMethodPreset | null
+}
+
+/**
+ * The step-3 single-marker group's last facts, with the files they were
+ * computed for (marker-choice-leave-out, audit fix: the step-4 screen
+ * cannot know the group's visibility on its first render from the picker's
+ * cards — they arrive only after the first eligibility answer — so the
+ * study step, which computes the same facts from the same file and
+ * answers, hands them over). Memory only, never persisted (a reload loses
+ * the files anyway); `reset()` forgets it. `inventoryKey` is the
+ * `stableInventoryKey` of the validation inventory the facts were computed
+ * from — a key mismatch (a file changed since) means the facts are NOT
+ * known for the current file and the step-4 screen holds its requests.
+ */
+export interface SingleMarkerGroupFacts {
+  inventoryKey: string
+  facts: SingleMarkerFacts
 }
 
 /** The store's data fields (the `IntakeSnapshot` + the recall map). */
@@ -161,6 +180,12 @@ export interface TxrIntakeState extends IntakeSnapshot {
    * Memory only, never persisted.
    */
   lookAheadDay: number | null
+  /**
+   * The step-3 single-marker group's last facts for the current files (see
+   * [`SingleMarkerGroupFacts`]) — the handoff the step-4 screen reads on
+   * its first render. Memory only, never persisted.
+   */
+  singleMarkerGroup: SingleMarkerGroupFacts | null
 }
 
 /**
@@ -501,6 +526,7 @@ const TxrIntakeDef = defineStore('TxrIntake', {
     methodPicks: null as MethodPicks | null,
     dayFacts: null as FileTimeline | null,
     lookAheadDay: null as number | null,
+    singleMarkerGroup: null as SingleMarkerGroupFacts | null,
     predictSource: null as PredictModelSource | null,
   },
   actions: (set, get) => {
@@ -708,6 +734,14 @@ const TxrIntakeDef = defineStore('TxrIntake', {
         set({ lookAheadDay: day })
       },
 
+      /**
+       * Write the step-3 single-marker group's facts (the study step's
+       * handoff; see [`SingleMarkerGroupFacts`]). `null` forgets them.
+       */
+      setSingleMarkerGroup: (entry: SingleMarkerGroupFacts | null) => {
+        set({ singleMarkerGroup: entry })
+      },
+
       /** Screen E's method ticks for the current files (null forgets them). */
       setMethodPicks: (picks: MethodPicks | null) => {
         set({ methodPicks: picks })
@@ -880,11 +914,34 @@ const TxrIntakeDef = defineStore('TxrIntake', {
        * Store the ONE validation response — only when the current
        * joins/mapping/parameters still equal the key the page validated
        * against. A mutation in flight leaves validation null.
+       *
+       * marker-choice-leave-out: when the file's check comes back, a saved
+       * `chosen` marker the CURRENT file does not have is reset to the
+       * default `ranked` — a hidden group never filters (a marker the file
+       * lacks would refuse every no-list method at step 4 and at the run);
+       * a saved marker the file DOES have is kept (it is part of the draft,
+       * like the other answers).
        */
       applyValidation: (response: ValidationResponse, at: IntakeValidationKey) => {
         set(s => {
           if (!sameValidationKey(s, at)) return {}
-          return { validation: response, dayFacts: response.timeline ?? null }
+          const next: Partial<TxrIntakeState> = {
+            validation: response,
+            dayFacts: response.timeline ?? null,
+          }
+          // marker-choice-leave-out: only the TRAINING file's check resets a
+          // saved `chosen` marker the checked file lacks (the predict path's
+          // file check — the N screen's one file — must never: the choice
+          // is about the learn side's markers, and the predict file has no
+          // methods to pick markers for; a saved marker valid for the
+          // training file is not invalidated by a predict file lacking it).
+          if (s.mode === 'study' && s.singleMarkerChoice.mode === 'chosen') {
+            const mains = mainMarkerKeys(response.inventory?.markers ?? [])
+            if (mains.length === 0 || !mains.includes(s.singleMarkerChoice.marker)) {
+              next.singleMarkerChoice = { mode: 'ranked' } as SingleMarkerChoice
+            }
+          }
+          return next
         })
       },
 
@@ -909,6 +966,7 @@ const TxrIntakeDef = defineStore('TxrIntake', {
           methodPicks: null,
           dayFacts: null,
           lookAheadDay: null,
+          singleMarkerGroup: null,
           predictSource: null,
         })
       },

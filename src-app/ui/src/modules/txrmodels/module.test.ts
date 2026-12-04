@@ -356,6 +356,11 @@ describe('txrmodels module (TEST-MOD-01)', () => {
           p !== 'src-app/server/src/modules/method_catalogue/estimate.rs' &&
           p !== 'src-app/server/src/modules/method_catalogue/routes.rs' &&
           p !== 'src-app/server/src/modules/execution_engine/orchestrator.rs' &&
+          // marker-choice-leave-out (its DRIFT-1): the leave-out question
+          // scope — `marker_rank::in_marker_question` + the bundle/orchestrator
+          // sites that apply it, so step 3, step 4 and the run agree.
+          p !== 'src-app/server/src/modules/execution_engine/marker_rank.rs' &&
+          p !== 'src-app/server/src/modules/execution_engine/bundle.rs' &&
           p !== 'src-app/server/src/modules/model_store/types.rs' &&
           p !== 'src-app/server/src/modules/pretrained_catalogue/types.rs' &&
           // fix/wsl-methods-cannot-run (its DRIFT-1): sandbox/config.rs gains

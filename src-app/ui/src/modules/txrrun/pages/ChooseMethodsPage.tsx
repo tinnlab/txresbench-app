@@ -6,9 +6,11 @@ import { ApiClient } from '@/api-client'
 import type {
   InventoryEligibilityRequest,
   MarkerRankingRequest,
+  SingleMarkerChoice,
   TxrRunStatus,
 } from '@/api-client/types'
 import type { IntakeSnapshot } from '@/modules/txrintake'
+import { singleMarkerFacts } from '@/modules/txrintake/lib/singleMarker'
 import {
   buildMethodFilters,
   buildTxrRunInput,
@@ -214,6 +216,13 @@ const NO_CARDS: TxrMethodCard[] = []
 /** The pending line (the list's place while the summary is transiently null). */
 const PENDING_REFRESH_LINE = 'Re-check your files to see what can run.'
 
+/** The run-bar reason while the step-3 question's group visibility is not
+ *  known for the CURRENT files (marker-choice-leave-out): the saved choice
+ *  must never produce a run before the screen can say whether the question
+ *  applies to this file. */
+const GROUP_UNKNOWN_RUN_REASON =
+  'Checking which markers the methods that fit take — try again in a moment.'
+
 /** The run statuses DEC-18 calls "active" (the one-active-run 409's target). */
 const ACTIVE_RUN_STATUSES: ReadonlySet<TxrRunStatus> = new Set([
   'creating',
@@ -270,6 +279,7 @@ function diffPatch(next: RunSettings, current: RunSettings): Partial<RunSettings
  *  files keeps the ticks instead of seeding the recommendation again. */
 function TxrMethodPickerFrame({
   inventory,
+  filesKey,
   selected,
   seeded,
   onSelectionChange,
@@ -285,6 +295,10 @@ function TxrMethodPickerFrame({
   demo = false,
 }: {
   inventory: InventoryEligibilityRequest
+  /** The files the `inventory` was built from (`stableInventoryKey` of the
+   *  validation inventory, null without one) — reported back with the cards
+   *  so the host never pairs old cards with a new file's facts. */
+  filesKey: string | null
   selected: ReadonlySet<string>
   /** Ticks already exist for these files (seeded before, or the user's own). */
   seeded: boolean
@@ -292,8 +306,11 @@ function TxrMethodPickerFrame({
   onSelectionChange(next: ReadonlySet<string>): void
   /** The user's own change (a tick or a preset): the seed never overrides it. */
   onUserSelectionChange(next: ReadonlySet<string>): void
-  /** The joined cards and the method list they come from (`null` before the first). */
-  onCards(cards: TxrMethodCard[], methodListSequence: number | null): void
+  /** The joined cards and the method list they come from (`null` before the
+   *  first), with the files key of the inventory they were built from;
+   *  `loading` says the report is NOT the hook's initial empty state (or a
+   *  still-loading rebuild's last answer) — the host only adopts an answer. */
+  onCards(cards: TxrMethodCard[], methodListSequence: number | null, filesKey: string | null, loading: boolean): void
   onChangeFiles(): void
   onChangeSettings(): void
   /** How many times the user changed a setting the eligibility request
@@ -353,7 +370,11 @@ function TxrMethodPickerFrame({
   }, [error])
 
   useEffect(() => {
-    onCards(cards, methodListSequence)
+    // The report is the hook's ANSWER only (never its initial empty state
+    // while the first request is in flight — the marker-choice-leave-out
+    // facts would read an empty list as a KNOWN hidden group and flip the
+    // plan to ranked).
+    onCards(cards, methodListSequence, filesKey, loading)
     if (cards !== initialCards.current) {
       const keys = runnableCards(cards).map(card => card.key)
       const asked = recheckAsks.current !== answeredAsks.current
@@ -442,6 +463,63 @@ export function ChooseMethodsPage() {
   const joins = useStore(useTxrIntakeStore, s => s.joins)
   const mapping = useStore(useTxrIntakeStore, s => s.mapping)
   const validation = useStore(useTxrIntakeStore, s => s.validation)
+  const inventory = validation?.inventory ?? null
+  // The picker's cards with the files key of the inventory they were built
+  // from (set through the frame's `onCards` report below): the step-3
+  // question's group facts (marker-choice-leave-out) may only read the cards
+  // of the CURRENT files — an old file's cards never answer for a new one.
+  const [cardsState, setCards] = useState<TxrMethodCard[]>([])
+  const [cardsFilesKey, setCardsFilesKey] = useState<string | null>(null)
+  // The files the CURRENT validation was computed for (the same key the
+  // step-3 group-facts handoff and the cards' report carry).
+  const filesKey = useMemo(
+    () => (inventory === null ? null : stableInventoryKey(inventory)),
+    [inventory],
+  )
+  // The step-3 question's group facts — the SAME n/visible rule the step-3
+  // panel applies (the shared definition in `txrintake/lib/singleMarker.ts`,
+  // the server's `in_marker_question`): the fitting no-list single/multi
+  // methods taking FEWER markers than the file has (group-own verdicts still
+  // count). Read from THIS screen's cards once they are for the CURRENT
+  // files (a hidden group never filters — ranked default, whatever is
+  // saved), and from step 3's handoff BEFORE the first answer
+  // (marker-choice-leave-out audit: with no cards yet, the group's
+  // visibility is unknown for the current file — the requests are held and
+  // Run is unavailable until it is, or the handoff says it). `null` =
+  // not known for the current files.
+  const cardsSmGroup = useMemo(() => {
+    if (inventory === null || cardsFilesKey !== filesKey) return null
+    const methodFacts = cardsState.map(card => ({
+      id: card.id,
+      kind: card.needs.markerKind ?? ('any' as const),
+      count: card.needs.markerCount ?? 0,
+      noFixedList: card.needs.noFixedList ?? false,
+    }))
+    // The FULL reasons with their params (never the first code alone): a
+    // method with a group-own reason first and a REAL cause second is not
+    // the question's (it does not fit), and a `MARKER_COUNT_UNMET`'s params
+    // say whether it is the plan's own target. The defensive fallback (a
+    // fixture/fallback card without the structured set) reads the first code.
+    const verdicts = new Map(
+      cardsState.map(card => [
+        card.id,
+        {
+          reasons:
+            card.run.reasons ??
+            (card.run.reasonCode === null ? [] : [{ code: card.run.reasonCode }]),
+        },
+      ]),
+    )
+    return singleMarkerFacts(inventory, methodFacts, verdicts)
+  }, [inventory, cardsState, cardsFilesKey, filesKey])
+  const storedSmGroup = useStore(useTxrIntakeStore, s => s.singleMarkerGroup)
+  const smGroup = useMemo(() => {
+    if (cardsSmGroup !== null) return cardsSmGroup
+    if (storedSmGroup !== null && filesKey !== null && storedSmGroup.inventoryKey === filesKey) {
+      return storedSmGroup.facts
+    }
+    return null
+  }, [cardsSmGroup, storedSmGroup, filesKey])
   const parameters = useStore(useTxrIntakeStore, s => s.parameters)
   const methodPicks = useStore(useTxrIntakeStore, s => s.methodPicks)
   const dayFacts = useStore(useTxrIntakeStore, s => s.dayFacts)
@@ -513,8 +591,25 @@ export function ChooseMethodsPage() {
   // wait) and the line above reads "Ranking your markers…". The demo keeps
   // its recorded setup — no live ranking there.
   const singleMarkerChoice = useStore(useTxrIntakeStore, s => s.singleMarkerChoice)
+  // marker-choice-leave-out: a HIDDEN group never filters — the ranking
+  // request, the eligibility plan, the line and the run request all use the
+  // ranked default (whatever is saved) whenever the step-3 question's group
+  // is not visible (no file, one main marker, n = 0). n and `visible` are
+  // the SAME under all three options for the same file and answers, so this
+  // decision is stable. `smGroup === null` (the group's visibility is not
+  // known for the CURRENT files yet — step 3's handoff missing and
+  // the cards still the old files') is NOT a hidden group: the saved choice
+  // must neither filter (we cannot say) nor silently revert to ranked — the
+  // requests are held and Run is unavailable until the facts are known.
+  const effectiveChoice: SingleMarkerChoice =
+    smGroup !== null && smGroup.visible ? singleMarkerChoice : { mode: 'ranked' }
   const markerRankingRequest = useMemo<MarkerRankingRequest | null>(() => {
-    if (isDemo || validation === null) return null
+    // marker-choice-leave-out: the ranking request goes out only once the
+    // group's visibility is known for the CURRENT file (step 3's
+    // handoff on the first render, the cards' answer after) — a hidden
+    // group's saved choice must never reach it, nor a choice whose file is
+    // not the one on screen.
+    if (isDemo || validation === null || smGroup === null) return null
     try {
       const input = buildTxrRunInput(
         {
@@ -530,7 +625,8 @@ export function ChooseMethodsPage() {
         ...input,
         endpoint: settings.endpoint,
         decision_day: settings.decision_day,
-        ...(singleMarkerChoice.mode === 'ranked' ? {} : { single_marker: singleMarkerChoice }),
+        // marker-choice-leave-out: the ranked default sends no single_marker.
+        ...(effectiveChoice.mode === 'ranked' ? {} : { single_marker: effectiveChoice }),
       } as MarkerRankingRequest
     } catch {
       // No measurements file (the page's empty state already says so).
@@ -546,10 +642,17 @@ export function ChooseMethodsPage() {
     mapping,
     settings.endpoint,
     settings.decision_day,
-    singleMarkerChoice,
+    effectiveChoice,
+    smGroup,
   ])
   const ranking = useMarkerRanking(markerRankingRequest)
-  const markerPlan = eligibilityMarkerPlan(singleMarkerChoice, ranking.response, ranking.loading)
+  // marker-choice-leave-out: while the group's visibility is UNKNOWN for the
+  // current files, the eligibility request may still go out but must carry
+  // NO plan (a saved choice's block would filter what may not be in the
+  // question; the count-rule verdicts give the same n via the group-own
+  // rule, and the first cards answer make the facts known).
+  const markerPlan =
+    smGroup === null ? undefined : eligibilityMarkerPlan(effectiveChoice, ranking.response, ranking.loading)
   // The patients file's Extra-inputs facts (memoized: the settings card and
   // the eligibility request both read them; the object is rebuilt only when
   // the file object changes).
@@ -784,9 +887,6 @@ export function ChooseMethodsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runConfig.loadCount])
 
-  const inventory = validation?.inventory ?? null
-  // The ticks kept for THESE files (the intake store's `methodPicks`, keyed
-  // by the inventory's content): other files' ticks are not this screen's.
   const picksKey = useMemo(
     () => (inventory === null ? null : stableInventoryKey(inventory)),
     [inventory],
@@ -860,34 +960,60 @@ export function ChooseMethodsPage() {
   // ride when the switch is on, `[]` when it is off (the request's verdict
   // then follows the switch exactly as before the option-A change).
   const settingsInventory = useMemo(
-    () =>
-      inventory === null
-        ? null
-        : {
-            ...inventory,
-            decision_day: settings.decision_day,
-            covariates:
-              covariates !== null && covariates.availability === 'present'
-                ? inventory.covariates
-                : covariates !== null &&
-                    covariates.availability === 'unknown' &&
-                    settings.covariates
-                  ? inventory.covariates
-                  : [],
-            ...(hasMethodFilters(methodFilters) ? { filters: methodFilters } : {}),
-            // The step-4 marker plan (round 2): the ranking route's result
-            // copied onto the eligibility request so the no-list verdicts
-            // match the run; omitted while the ranking is still loading (a
-            // stale plan for the OLD endpoint/day is never used).
-            ...(markerPlan !== undefined ? { marker_plan: markerPlan } : {}),
-            // The rows' times and the "Fast only" preset are for the LEARNING
-            // run this screen builds (the create path posts mode 'train') —
-            // the server applies the cross-check factor once, here.
-            mode: 'train' as const,
-          },
-    [inventory, settings.decision_day, covariates, settings.covariates, methodFilters, markerPlan],
+    () => {
+      // The eligibility request may go out while the group's visibility is
+      // still UNKNOWN (no step-3 handoff, cards not in yet) — it carries
+      // NO plan then (see `markerPlan` above): the count-rule verdicts give
+      // the same n (the group-own rule), and the first cards make the facts
+      // known. A HIDDEN group is known the same way and never filters.
+      if (inventory === null) return null
+      // marker-choice-leave-out: a VISIBLE group's eligibility request waits
+      // for its plan — the ranking's answer (or the known failure), so the
+      // FIRST request already carries the saved choice's plan — never a
+      // no-plan answer the list would then correct (no duplicate on mount).
+      if (
+        smGroup !== null &&
+        smGroup.visible &&
+        (ranking.loading || (markerPlan === undefined && ranking.error === null))
+      ) {
+        return null
+      }
+      return {
+        ...inventory,
+        decision_day: settings.decision_day,
+        covariates:
+          covariates !== null && covariates.availability === 'present'
+            ? inventory.covariates
+            : covariates !== null &&
+                covariates.availability === 'unknown' &&
+                settings.covariates
+              ? inventory.covariates
+              : [],
+        ...(hasMethodFilters(methodFilters) ? { filters: methodFilters } : {}),
+        // The step-4 marker plan (round 2): the ranking route's result
+        // copied onto the eligibility request so the no-list verdicts
+        // match the run; omitted while the ranking is still loading (a
+        // stale plan for the OLD endpoint/day is never used). A hidden
+        // group's plan is the RANKED default's (effectiveChoice above),
+        // so the saved choice never filters what is not in the question.
+        ...(markerPlan !== undefined ? { marker_plan: markerPlan } : {}),
+        // The rows' times and the "Fast only" preset are for the LEARNING
+        // run this screen builds (the create path posts mode 'train') —
+        // the server applies the cross-check factor once, here.
+        mode: 'train' as const,
+      }
+    },
+    [
+      inventory,
+      smGroup,
+      settings.decision_day,
+      covariates,
+      settings.covariates,
+      methodFilters,
+      markerPlan,
+      ranking.error,
+    ],
   )
-  const [cardsState, setCards] = useState<TxrMethodCard[]>([])
   // While the validation is null (Change files has just changed a file),
   // the picker frame is unmounted and its last cards are the OLD files'
   // cards: the page counts nothing then (the Extra-inputs help falls back to
@@ -897,11 +1023,13 @@ export function ChooseMethodsPage() {
   // The step-4 marker line (single-marker-choice round 2): the ranking's
   // sentence for the choice, the route's no-ranking message, or the waiting
   // line — only when a SHOWN method has no fixed list (the list itself does
-  // not wait for the ranking). The demo keeps its recorded setup: no line.
+  // not wait for the ranking). A hidden group (marker-choice-leave-out) shows
+  // the ranked sentence — the choice never filters what is not in the
+  // question. The demo keeps its recorded setup: no line.
   const markerLine = isDemo
     ? null
     : markerLineText(
-        singleMarkerChoice,
+        effectiveChoice,
         ranking.response,
         ranking.loading,
         cards,
@@ -918,10 +1046,23 @@ export function ChooseMethodsPage() {
   // selection made on one list never starts a run on another (409 METHOD_LIST_CHANGED).
   // Never the latest status read: that moves ahead of the cards until they reload.
   const cardsListSequence = useRef<number | null>(null)
-  const onCards = useCallback((next: TxrMethodCard[], sequence: number | null): void => {
-    cardsListSequence.current = sequence
-    setCards(next)
-  }, [])
+  const onCards = useCallback(
+    (
+      next: TxrMethodCard[],
+      sequence: number | null,
+      nextFilesKey: string | null,
+      loading: boolean,
+    ): void => {
+      // Only an ANSWER (never the hook's initial empty state, nor a
+      // still-loading rebuild's last answer): an empty first report read as
+      // facts would claim a hidden group for the current file.
+      if (loading) return
+      cardsListSequence.current = sequence
+      setCards(next)
+      setCardsFilesKey(nextFilesKey)
+    },
+    [],
+  )
 
   // The mount-time seed and the eligibility prune can both make a required
   // method ticked while the switch is off; the auto-on and the latched
@@ -1013,7 +1154,9 @@ export function ChooseMethodsPage() {
           { ...input, keep_copies: keepCopies },
           { ...settings, at_a_time: opts.atATime, save_models: opts.saveModels },
           keys,
-          singleMarkerChoice,
+          // marker-choice-leave-out: a hidden group never filters — the run
+          // uses the ranked default, whatever is saved.
+          effectiveChoice,
         )
         // The method list the cards came from: a run is never started from a
         // selection made on another list (409 METHOD_LIST_CHANGED).
@@ -1074,7 +1217,7 @@ export function ChooseMethodsPage() {
       cards,
       navigate,
       updateSelection,
-      singleMarkerChoice,
+      effectiveChoice,
     ],
   )
 
@@ -1138,7 +1281,12 @@ export function ChooseMethodsPage() {
         }}
         runLabelSuffix={isDemo ? DEMO_RUN_BUTTON_SUFFIX : undefined}
         back={<TxrStepBack look="run-bar" />}
-        blockedReason={lookAheadBlocked}
+        // marker-choice-leave-out: Run is not possible while the group's
+        // visibility is not known for the CURRENT files (the cards are still
+        // the old file's or step 3's handoff is missing) — a run
+        // started then would use the ranked default instead of the saved
+        // choice (or, worse, a choice that does not belong to this file).
+        blockedReason={smGroup === null ? GROUP_UNKNOWN_RUN_REASON : lookAheadBlocked}
       />
     ) : null
 
@@ -1242,6 +1390,7 @@ export function ChooseMethodsPage() {
               ) : (
                 <TxrMethodPickerFrame
                   inventory={settingsInventory}
+                  filesKey={filesKey}
                   selected={selected}
                   seeded={ownPicks !== null}
                   onSelectionChange={next => updateSelection(() => next, false)}

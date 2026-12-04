@@ -244,6 +244,39 @@ describe('buildMethodCards — the screen-E catalogue × eligibility join', () =
       'needs LDH, not in your file',
       'needs 3 or more draws; 20 of 151 have them',
     ])
+    // marker-choice-leave-out: the card also carries the verdict's FULL
+    // structured reasons with their params (never only the first code) —
+    // the step-4 group facts read them.
+    expect(cards[0].run.reasons).toEqual([
+      { code: 'ENV_IMAGE_MISSING' },
+      { code: 'REQUIRED_MARKER_MISSING' },
+      { code: 'MIN_DRAWS_UNMET' },
+    ])
+    const count = buildMethodCards(
+      [m],
+      eligibility([
+        verdict('alpha', {
+          status: 'cannot_run',
+          reasons: [
+            { code: 'MARKERS_LEFT_OUT' },
+            {
+              code: 'MARKER_COUNT_UNMET',
+              params: { expected: 5, found: 3, file_markers: 3, markers: ['M1', 'M2', 'M3'] },
+            },
+          ],
+          coverage: { eligible: 0, total: 151, fraction: 0 },
+          min_draws: { required: 3, met: 20, unmet_patients: 131 },
+        }),
+      ]),
+    )
+    expect(count[0].run.reasons).toEqual([
+      { code: 'MARKERS_LEFT_OUT' },
+      {
+        code: 'MARKER_COUNT_UNMET',
+        params: { expected: 5, found: 3, file_markers: 3, markers: ['M1', 'M2', 'M3'] },
+      },
+    ])
+    expect(count[0].run.reasonCode).toBe('MARKERS_LEFT_OUT')
   })
 
   it('a cannot card whose first reason is RUNNER_UNAVAILABLE reads the notice line and the notice fix (w10a2)', () => {

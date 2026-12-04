@@ -142,14 +142,16 @@ describe('planBlockOf + eligibilityMarkerPlan', () => {
       marker: 'ctdna_mm',
       top: ['ctdna_mm', 'ldh'],
       offered: ['ctdna_mm', 'ldh', 'cea'],
+      source: 'step4',
     })
     // leave_out carries no markers; a ranked answer's top rides the block.
     expect(planBlockOf(LEAVE_OUT, answer)).toEqual({
       mode: 'leave_out',
       top: ['ctdna_mm', 'ldh'],
       offered: ['ctdna_mm', 'ldh', 'cea'],
+      source: 'step4',
     })
-    expect(planBlockOf(RANKED, ranking({ top: [], offered: [] }))).toEqual({ mode: 'ranked' })
+    expect(planBlockOf(RANKED, ranking({ top: [], offered: [] }))).toEqual({ mode: 'ranked', source: 'step4' })
   })
 
   it('the eligibility plan is undefined while loading and after a failure (never a stale plan)', () => {
@@ -162,16 +164,18 @@ describe('planBlockOf + eligibilityMarkerPlan', () => {
       mode: 'chosen',
       marker: 'ctdna_mm',
       top: ['ctdna_mm'],
+      source: 'step4',
     })
   })
 
   it('leave_out and a ranking error are known refusals — their blocks ride even without a ranking', () => {
-    expect(eligibilityMarkerPlan(LEAVE_OUT, null, false)).toEqual({ mode: 'leave_out' })
+    expect(eligibilityMarkerPlan(LEAVE_OUT, null, false)).toEqual({ mode: 'leave_out', source: 'step4' })
     const failed = ranking({ error: { code: 'MARKER_RANKING_TOO_FEW', message: 'Fewer than 10 patients…' } })
     expect(eligibilityMarkerPlan(CHOSEN, failed, false)).toEqual({
       mode: 'chosen',
       marker: 'ctdna_mm',
       error: { code: 'MARKER_RANKING_TOO_FEW', message: 'Fewer than 10 patients…' },
+      source: 'step4',
     })
   })
 })
@@ -307,7 +311,7 @@ describe('round 2c: a malformed ranking answer never throws or fabricates a plan
   it('eligibilityMarkerPlan treats it like a failed call: no plan, leave_out still known', () => {
     expect(eligibilityMarkerPlan(RANKED, malformed, false)).toBeUndefined()
     expect(eligibilityMarkerPlan(CHOSEN, malformed, false)).toBeUndefined()
-    expect(eligibilityMarkerPlan(LEAVE_OUT, malformed, false)).toEqual({ mode: 'leave_out' })
+    expect(eligibilityMarkerPlan(LEAVE_OUT, malformed, false)).toEqual({ mode: 'leave_out', source: 'step4' })
   })
 
   it('markerLineText renders nothing (the route never answered)', () => {

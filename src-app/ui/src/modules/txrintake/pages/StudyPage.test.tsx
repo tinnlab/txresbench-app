@@ -1646,7 +1646,7 @@ describe('StudyPage single-marker-choice round 2', () => {
     // The preview is re-issued with the plan (the request content changed).
     await waitFor(() => {
       const preview = api.eligibility.mock.calls.at(-1)![0].preview
-      expect(preview.marker_plan).toEqual({ mode: 'chosen', marker: 'ctdna_mm' })
+      expect(preview.marker_plan).toEqual({ mode: 'chosen', marker: 'ctdna_mm', source: 'step3' })
     })
   })
 
@@ -1663,11 +1663,112 @@ describe('StudyPage single-marker-choice round 2', () => {
     expect(store().singleMarkerChoice).toEqual({ mode: 'leave_out' })
     await waitFor(() => {
       const preview = api.eligibility.mock.calls.at(-1)![0].preview
-      expect(preview.marker_plan).toEqual({ mode: 'leave_out' })
+      expect(preview.marker_plan).toEqual({ mode: 'leave_out', source: 'step3' })
     })
     expect(
       screen.getByTestId('txr-intake-single-marker-leave-out').getAttribute('aria-checked'),
     ).toBe('true')
+  })
+
+  it('marker-choice-leave-out: picking leave-out keeps the group visible and checked; switching back to ranked works', async () => {
+    api.list.mockResolvedValue({ methods: [summaryOf('m-fit', 'single', 1)], total: 1 } as never)
+    // The panel answers like the server now does: under the leave_out plan
+    // the in-question method reads MARKERS_LEFT_OUT — the group's own
+    // reason, so n and visible are unchanged (the group never depends on
+    // its own answer).
+    api.eligibility.mockImplementation(
+      (body: { preview: { marker_plan?: { mode?: string } } }) => {
+        const left = body.preview.marker_plan?.mode === 'leave_out'
+        return Promise.resolve({
+          methods: [
+            {
+              id: 'm-fit',
+              status: left ? 'cannot_run' : 'can_run',
+              reasons: left ? [{ code: 'MARKERS_LEFT_OUT' }] : [],
+              coverage: { eligible: 8, total: 8, fraction: 1 },
+              min_draws: { required: 1, met: 8, unmet_patients: 0 },
+              missing_markers: [],
+              missing_groups: [],
+              estimated_seconds: 0,
+              estimate_quality: 'estimate',
+            },
+          ],
+          total_fit: 1,
+          total_some: 0,
+          total_cannot: 0,
+          total_no_env: 0,
+        })
+      },
+    )
+    seedStudyFile()
+    renderStudy()
+    await answerOneGroup()
+    await screen.findByTestId('txr-intake-study-single-marker')
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('txr-intake-single-marker-leave-out'))
+    })
+    expect(store().singleMarkerChoice).toEqual({ mode: 'leave_out' })
+    // The group STAYS (it does not hide itself) with the leave-out option
+    // pressed, and the preview carries the leave_out plan.
+    await waitFor(() => {
+      expect(screen.getByTestId('txr-intake-study-single-marker')).toBeTruthy()
+      expect(
+        screen.getByTestId('txr-intake-single-marker-leave-out').getAttribute('aria-checked'),
+      ).toBe('true')
+    })
+    await waitFor(() => {
+      const preview = api.eligibility.mock.calls.at(-1)![0].preview
+      expect(preview.marker_plan).toEqual({ mode: 'leave_out', source: 'step3' })
+    })
+    // Switching back to the first (ranked) option works: the store and the
+    // pressed radio are the ranked default, and the panel reverts to the
+    // no-plan verdicts (the method fits again — nothing is left out; the
+    // leave_out plan was already asserted on the wire above).
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('txr-intake-single-marker-ranked'))
+    })
+    expect(store().singleMarkerChoice).toEqual({ mode: 'ranked' })
+    expect(
+      screen.getByTestId('txr-intake-single-marker-ranked').getAttribute('aria-checked'),
+    ).toBe('true')
+    await waitFor(() => {
+      expect(within(screen.getByTestId('txr-intake-panel-excluded')).getByText('None')).toBeTruthy()
+    })
+  })
+
+  it('marker-choice-leave-out: a hidden group sends no plan at the preview, whatever is saved', async () => {
+    // One main marker: there is no question (single takes exactly the file's
+    // count), so a saved leave_out must not filter.
+    api.list.mockResolvedValue({ methods: [summaryOf('m-fit', 'single', 1)], total: 1 } as never)
+    seedStudyFile([MAIN_MARKERS[0]])
+    act(() => {
+      useTxrIntakeStore.setState({ singleMarkerChoice: { mode: 'leave_out' } })
+    })
+    renderStudy()
+    await answerOneGroup()
+    await waitFor(() => {
+      expect(api.eligibility).toHaveBeenCalled()
+      const preview = api.eligibility.mock.calls.at(-1)![0].preview
+      expect(preview.marker_plan).toBeUndefined()
+    })
+    expect(screen.queryByTestId('txr-intake-study-single-marker')).toBeNull()
+
+    // No method in the question (only an any no-list method) on a 2-marker
+    // file: hidden too, and the saved leave_out still does not filter.
+    await cleanup()
+    __resetFetchCacheForTests()
+    api.eligibility.mockClear()
+    api.list.mockResolvedValue({ methods: [summaryOf('m-fit', 'any', 1)], total: 1 } as never)
+    seedStudyFile()
+    renderStudy()
+    await answerOneGroup()
+    await waitFor(() => {
+      expect(api.eligibility).toHaveBeenCalled()
+      const preview = api.eligibility.mock.calls.at(-1)![0].preview
+      expect(preview.marker_plan).toBeUndefined()
+    })
+    expect(screen.queryByTestId('txr-intake-study-single-marker')).toBeNull()
   })
 
   it('a multi no-list method still gives the n = 1 question ("uses fewer")', async () => {

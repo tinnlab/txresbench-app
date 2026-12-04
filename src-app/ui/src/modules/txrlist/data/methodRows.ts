@@ -211,6 +211,7 @@ function unavailableCard(summary: MethodSummary): TxrMethodCard {
       reasonLines,
       reasonFix: reasonFixOf('NOT_RUNNABLE'),
       disabled: true,
+      reasons: [{ code: 'NOT_RUNNABLE' }],
     },
   }
 }
@@ -302,6 +303,11 @@ export function buildMethodCards(
         reasonLines,
         reasonFix: reasonFixOf(reasonCode, verdict.reasons[0]?.params, verdict.missing_markers),
         disabled: status === 'cannot',
+        // The FULL structured reasons (code + params) — the step-4 marker
+        // group facts read them (marker-choice-leave-out: the first code
+        // alone loses the real cause beside a group-own reason, and the
+        // params of a MARKER_COUNT_UNMET decide its group-own test).
+        reasons: verdict.reasons,
       },
     }
   })
