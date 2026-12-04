@@ -5580,9 +5580,15 @@ async fn run_method_via_lanes(drive: Arc<RunDrive>, prepared: Arc<PreparedRun>, 
 
     // Admission (DEC-3/4): the jobs row is the slot + the cancel registration
     // + the provenance record. `register_cancel` BEFORE the admit: a stop
-    // racing the spawn is not lost (the provenance-verify discipline).
+    // racing the spawn is not lost (the provenance-verify discipline). The
+    // receiver is KEPT from registration — never re-subscribed after the
+    // Running patch — so a stop signalled while the row reads `running` is
+    // already on this receiver (a later `cancel_receiver` pick-up can miss a
+    // signal sent between the Running patch and the subscription, turning a
+    // stop-all's `running → stopped` into a method that waits out its own
+    // 30 s timeout — the runner's terminal-proof race).
     let job_id = Uuid::new_v4();
-    crate::modules::jobs::runtime::runtime().register_cancel(job_id);
+    let cancel = crate::modules::jobs::runtime::runtime().register_cancel(job_id);
     drive.record_job(&method_id, job_id);
     let label = drive
         .dir
@@ -5647,9 +5653,6 @@ async fn run_method_via_lanes(drive: Arc<RunDrive>, prepared: Arc<PreparedRun>, 
     // Execute (ITEM-9's seam), then the finally-shaped close: the admitted
     // jobs row is terminal on EVERY exit path (the provenance-verify
     // discipline — a running row holds a global slot forever).
-    let cancel = crate::modules::jobs::runtime::runtime()
-        .cancel_receiver(job_id)
-        .unwrap_or_else(|| watch::channel(false).1);
     let (sink, mut sink_rx) = RunMethodSink::channel();
     // The drainer: the executor's log lines + progress frames land in
     // `txr_run_logs` + the SSE stream (the pane streams during the run); it
@@ -6013,6 +6016,12 @@ async fn ensure_method_env(
     // Which artifact the last `last_bytes` belongs to (`None` = no poll yet):
     // the base→layer switch resets the counter (PLAN 2).
     let mut last_base_phase: Option<bool> = None;
+    // Whether the env poll wrote a `bytes_total` that is NOT the layer size
+    // (the base phase's `None` for an unlisted base size, or the base's own
+    // size while the base downloads): the env phase's end then writes the
+    // layer size back (the row's denominator is the LAYER's size whenever
+    // the manifest names it, as on main — bug-download-messages 3).
+    let mut bytes_total_dirty = false;
     let mut base_logged = false;
     let mut ensure_task_handle = ensure_task;
     let phase = loop {
@@ -6135,6 +6144,14 @@ async fn ensure_method_env(
                     last_base_phase = Some(base_phase);
                     last_bytes = bytes;
                     last_state = state;
+                    // The env poll's denominator is the artifact it is
+                    // showing: the base's (or NULL for an unlisted base size)
+                    // while the base is not ready, the layer's size once the
+                    // base is. A write that is not the layer's own size marks
+                    // the row dirty for the env phase's end restore.
+                    if size_total != env.layer_size {
+                        bytes_total_dirty = true;
+                    }
                     let patch = MethodPatch {
                         bytes_downloaded: Some(bytes),
                         bytes_total: size_total,
@@ -6198,6 +6215,26 @@ async fn ensure_method_env(
         }
     };
 
+    // The env phase is over. The row's `bytes_total` is the LAYER's size
+    // whenever the manifest names it — the insert's value for a cache hit
+    // (the poll wrote nothing), or written back here when the poll showed
+    // the base phase's denominator (the base size, or NULL for an unlisted
+    // base size — the honest "size unknown" while the BASE is on screen).
+    // A NULL may therefore be observed only DURING the base phase; once the
+    // env phase ends (ready, failed or stopped) the layer size is the
+    // row's, as on main (bug-download-messages 3).
+    if bytes_total_dirty {
+        if let Some(layer_size) = env.layer_size {
+            let patch = MethodPatch {
+                bytes_total: Some(layer_size),
+                bytes_total_null: false,
+                ..Default::default()
+            };
+            if let Err(e) = drive.patch(&plan.method_id, patch).await {
+                tracing::warn!(method_id = %plan.method_id, error = %e, "execution engine: env end byte total restore failed");
+            }
+        }
+    }
     // A stopped env phase left the ensure task to unwind itself (the cancel
     // was issued; the attempt's worker joins within the provider's own
     // CANCEL_JOIN_TIMEOUT) — the task handle is dropped, its result never
@@ -7177,7 +7214,7 @@ mod tests {
             ),
             (
                 "ENV_REPOSITORY_UNKNOWN",
-                "Get \"https://ghcr.io/v2/\": dial tcp 1.2.3.4:443: i/o timeout",
+                "Get https://ghcr.io/v2/: dial tcp 1.2.3.4:443: i/o timeout",
                 "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
             ),
             (
@@ -8010,6 +8047,104 @@ mod tests {
         assert_eq!(row.status().expect("parses"), TxrRunStatus::Finished);
         let methods = repo.methods_for_run(summary.id).await.expect("methods");
         assert_eq!(methods[0].state, "finished");
+    }
+
+    /// bug-download-messages 3: the BASE phase's "size unknown" NULL (this
+    /// list has no `bases` record, so the base's denominator is unlisted) is a
+    /// LIVE-phase fact only — once the env phase ends (here the layer's
+    /// `ENV_STAGING_TIMEOUT` failure), the row's `bytes_total` is the LAYER's
+    /// manifest size again (as on main: the poll never leaves a changed
+    /// denominator behind, and a cache hit with nothing downloading writes
+    /// nothing — the insert's value stays).
+    #[tokio::test]
+    async fn env_poll_restores_the_layer_size_when_the_env_phase_ends() {
+        let _g = rootfs::scoped_data_root(test_data_dir("env-poll-restore"));
+        let pool = merged_pool().await;
+        let runtime = Arc::new(RunRuntime::new());
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(1500)));
+        // The base downloads (unlisted size → the row shows NULL), then the
+        // layer is REFUSED: the env phase ends failed with a NULL still on
+        // the row — the exact shape the env phase's end must restore.
+        env.set(
+            "base-r",
+            EnvPolicy::Downloading {
+                total: 90 * 1024,
+            },
+        );
+        env.set(
+            "landmark-cox-current",
+            EnvPolicy::Fail {
+                code: "ENV_STAGING_TIMEOUT",
+            },
+        );
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let req = cohort_run_request(&["landmark-cox-current"], 2, true);
+        let summary = start_run(pool.clone(), runtime, env, executor, owner(), req)
+            .await
+            .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let entry = crate::modules::method_list::builtin()
+            .env_for("landmark-cox-current")
+            .expect("entry");
+        let mut saw_base_null = false;
+        for _ in 0..150 {
+            let methods = repo.methods_for_run(summary.id).await.expect("methods");
+            if let Some(m) = methods.first() {
+                if m.bytes_downloaded > 0 && m.bytes_total.is_none() {
+                    saw_base_null = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_base_null,
+            "the base phase showed the row's size as unknown (NULL, never Some(0))"
+        );
+        let row = wait_terminal(&repo, summary.id).await;
+        assert_eq!(row.status().expect("parses"), TxrRunStatus::Finished);
+        let methods = repo.methods_for_run(summary.id).await.expect("methods");
+        assert_eq!(methods[0].state, "failed");
+        assert_eq!(
+            methods[0].bytes_total,
+            Some(entry.size_bytes as i64),
+            "the env phase's end wrote the layer's manifest size back over the \
+             base phase's NULL"
+        );
+    }
+
+    /// bug-download-messages 3: a CACHE hit (base and layer Ready, nothing
+    /// downloading) sends no bytes patch at all — the row keeps the size the
+    /// insert gave it (the layer's manifest size), never NULL, never a
+    /// different denominator.
+    #[tokio::test]
+    async fn env_poll_cache_hit_keeps_the_insert_layer_size() {
+        let _g = rootfs::scoped_data_root(test_data_dir("env-poll-cache-hit"));
+        let pool = merged_pool().await;
+        let runtime = Arc::new(RunRuntime::new());
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(5)));
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let req = cohort_run_request(&["landmark-cox-current"], 2, true);
+        let summary = start_run(pool.clone(), runtime, env, executor, owner(), req)
+            .await
+            .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let entry = crate::modules::method_list::builtin()
+            .env_for("landmark-cox-current")
+            .expect("entry");
+        let row = wait_terminal(&repo, summary.id).await;
+        assert_eq!(row.status().expect("parses"), TxrRunStatus::Finished);
+        let methods = repo.methods_for_run(summary.id).await.expect("methods");
+        let m = &methods[0];
+        assert_eq!(m.state, "finished");
+        assert_eq!(
+            m.bytes_total,
+            Some(entry.size_bytes as i64),
+            "the insert's layer size is the row's denominator (no NULL, no \
+             other size)"
+        );
+        assert_eq!(m.bytes_downloaded, 0, "a cache hit downloaded nothing");
     }
 
     /// bug-download-messages 4 (PLAN 4, audit round): two plans of one run
