@@ -204,6 +204,21 @@ describe('formatBytes (TEST-RUN-04)', () => {
     expect(formatBytes(160 * MB, null)).toBe('160 MB')
     expect(formatBytes(0, 250 * MB)).toBe('0 of 250 MB')
   })
+
+  it('renders the bytes alone when the total is 0 or the bytes are over it (bug-download-messages 4)', () => {
+    // Never a "N of 0 MB"; never an over-100 "N of M MB".
+    expect(formatBytes(32 * MB, 0)).toBe('32 MB')
+    expect(formatBytes(300 * MB, 250 * MB)).toBe('300 MB')
+    expect(formatBytes(0, 0)).toBe('0 MB')
+  })
+
+  it('treats a total that rounds to 0 MB as unknown (audit 7)', () => {
+    // A sub-MB total is no denominator: the line reads "N MB" only, never
+    // "N of 0 MB".
+    expect(formatBytes(2 * MB, 4096)).toBe('2 MB')
+    expect(formatBytes(0, 4096)).toBe('0 MB')
+    expect(formatBytes(1024, 400_000)).toBe('0 MB')
+  })
 })
 
 describe('formatProgress (TEST-RUN-04)', () => {
@@ -341,6 +356,18 @@ describe('formatRowTime + methodLabelOf (qa-fixes RES-01 null-vs-undefined)', ()
         null,
       ),
     ).toBe('160 of 250 MB')
+    // bug-download-messages 4: a counter reset (bytes over the total) or a
+    // 0 total reads the bytes alone — never a "0 of 0 MB", never an
+    // over-100 "N of M MB".
+    expect(
+      formatProgress(
+        row('downloading', { bytes_downloaded: 300 * MB, bytes_total: 250 * MB }),
+        null,
+      ),
+    ).toBe('300 MB')
+    expect(
+      formatProgress(row('downloading', { bytes_downloaded: 32 * MB, bytes_total: 0 }), null),
+    ).toBe('32 MB')
   })
 
   it('a null log-line method id is an engine-level line — never a "[null]" bracket', () => {

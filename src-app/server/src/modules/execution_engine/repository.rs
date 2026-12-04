@@ -429,6 +429,11 @@ pub struct MethodPatch {
     pub phase: Option<TxrPhase>,
     pub bytes_downloaded: Option<u64>,
     pub bytes_total: Option<u64>,
+    /// Write `bytes_total` to NULL (the env poll's honest "size unknown",
+    /// bug-download-messages audit 8 — never `Some(0)` for an unknown size).
+    /// `bytes_total: None` alone keeps the column (the COALESCE rule); this
+    /// flag is the one deliberate NULL write.
+    pub bytes_total_null: bool,
     pub job_id: Option<Uuid>,
     pub env_base_digest: Option<String>,
     pub env_layer_digest: Option<String>,
@@ -1106,6 +1111,7 @@ impl TxrRepository {
         let task = patch.task.map(|t| t.as_str());
         let bytes_downloaded = patch.bytes_downloaded.map(|v| v as i64);
         let bytes_total = patch.bytes_total.map(|v| v as i64);
+        let bytes_total_null = patch.bytes_total_null;
         let duration_ms = patch.duration_ms.map(|v| v as i64);
         let elapsed_secs = patch.elapsed_secs.map(|v| v as i64);
         let coverage_scored = patch.coverage_scored.map(|v| v as i64);
@@ -1132,7 +1138,7 @@ impl TxrRepository {
                  reason_detail = COALESCE($5, reason_detail),
                  phase = COALESCE($6, phase),
                  bytes_downloaded = COALESCE($7, bytes_downloaded),
-                 bytes_total = COALESCE($8, bytes_total),
+                 bytes_total = CASE WHEN $31 THEN NULL ELSE COALESCE($8, bytes_total) END,
                  job_id = COALESCE($9, job_id),
                  env_base_digest = COALESCE($10, env_base_digest),
                  env_layer_digest = COALESCE($11, env_layer_digest),
@@ -1198,6 +1204,7 @@ impl TxrRepository {
             env_layer_tag,
             env_base_tag,
             markers_used,
+            bytes_total_null,
         )
         .fetch_optional(&self.pool)
         .await

@@ -29,10 +29,15 @@
 //!
 //! ### Deliberate readings (recorded in DRIFT-1 ITEM-8)
 //!
-//! - The method row's download counter tracks the method's own LAYER (the
-//!   manifest `size_bytes`); the shared base image's download is an engine
-//!   log line, never a row counter (one row would double-count a byte stream
-//!   common to every method of the language family).
+//! - The method row's download counter tracks BOTH fetched artifacts, in
+//!   order: while the shared base is not ready the row shows the base's
+//!   bytes against the base's size (`bytes_total = base size`), then the
+//!   layer's bytes against the manifest `size_bytes` (bug-download-messages
+//!   2 — the old reading, a layer-only counter, left the row "waiting"
+//!   through a base download that is often the larger one). One line per env
+//!   id within a run: the first plan that polls an env id owns its progress
+//!   frames, a later plan of the same env shows the waiting message instead
+//!   (the shared counter is never read by two rows).
 //! - Env failures pass the provider's typed codes through verbatim when they
 //!   are in the typed env set; everything else is the engine's `ENV_UNREADY`;
 //!   executor errors keep their own typed codes (one reason vocabulary, the
@@ -88,6 +93,27 @@ use super::envmanifest;
 /// 500 ms status poll → `bytes_downloaded`/`progress_pct` → row update +
 /// `method` SSE frames).
 pub const ENV_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The env-progress frame word of the plan that owns an env's counter while
+/// the shared base downloads (PLAN 2, bug-download-messages 2).
+pub const ENV_PROGRESS_BASE_MESSAGE_PREFIX: &str = "downloading the shared base for ";
+
+/// The env-progress frame word of the plan that owns an env's counter while
+/// the method's layer downloads (PLAN 2).
+pub const ENV_PROGRESS_LAYER_MESSAGE_PREFIX: &str = "downloading ";
+
+/// The env-progress frame word of a plan whose env id another plan of the
+/// same run already polls (PLAN 4, bug-download-messages 4): no bytes, the
+/// waiting sentence, until the environment is ready.
+pub const ENV_PROGRESS_WAITING: &str =
+    "waiting: another model of this method is downloading the same environment";
+
+/// The env-progress frame word of a plan that must wait for another METHOD's
+/// download of the SHARED base (bug-download-messages 4 audit): the base id
+/// (`base-r`/`base-py`) is shared across methods of one language family, so
+/// a non-owner of the base is not "another model of this method" — it waits
+/// on the shared base.
+pub const ENV_PROGRESS_BASE_WAITING: &str = "waiting: the shared base is downloading";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The env-provider seam (PROV-SS-4, the `jobs::seams` idiom): the drive loop
@@ -207,25 +233,75 @@ pub fn base_env_id(entry: &envmanifest::ManifestEntry) -> String {
     format!("base-{}", entry.language.base_family())
 }
 
+/// The app-log line of an env-failure (bug-download-messages 1 + audit 5):
+/// logged ONCE here, from the orchestrator, with the method id, the env id,
+/// the source (oci ref) and the provider code — and the RAW machinery error
+/// once (in the `error` field; the message itself is a constant, so the raw
+/// text is never duplicated). The reason the user sees is the code's plain
+/// detail; this line is where the raw text survives. A USER STOP
+/// (`ENV_DOWNLOAD_CANCELLED`) is an info, not a warn: stopping is not a
+/// failure.
+pub(crate) fn log_env_failure(method_id: &str, env_id: &str, oci_ref: &str, e: &AppError) {
+    if e.error_code() == crate::modules::sandbox::method_env::ENV_DOWNLOAD_CANCELLED_CODE {
+        // A user stop is an info: stopping is not a failure.
+        tracing::info!(
+            method_id = %method_id,
+            env_id = %env_id,
+            oci_ref = %oci_ref,
+            code = %e.error_code(),
+            error = %e,
+            "execution engine: method environment download failed"
+        );
+    } else {
+        tracing::warn!(
+            method_id = %method_id,
+            env_id = %env_id,
+            oci_ref = %oci_ref,
+            code = %e.error_code(),
+            error = %e,
+            "execution engine: method environment download failed"
+        );
+    }
+}
+
+/// Which artifact an env-ensure failure came from (the orchestrator logs the
+/// failure with the env id + the source ref — the provider's error carries
+/// neither).
+struct EnvEnsureFailure {
+    env: EnvRef,
+    error: AppError,
+}
+
 /// The typed env-failure reason (INV-2: a download that cannot complete is a
 /// method failure with the typed reason — never a silent retry). The
 /// provider's own codes pass through verbatim (the reason vocabulary is one
 /// list after the reconcile growth — a consumer renderer switches on the
 /// code), the VM and WSL runner codes among them
 /// ([`crate::modules::sandbox::config::RUNNER_CODES`]); everything else is the engine's `ENV_UNREADY` with the message.
+///
+/// The DETAIL of a download-failure code is the code's own plain sentence
+/// (bug-download-messages 1, FOLLOW-UPS 92/67): the raw machinery text (a
+/// failed oras call's stderr, a tool path, a timeout's "last output") never
+/// reaches the reason — it goes to the app log at warn where the reason is
+/// built. Non-download pass-through codes (the layer/mount/runner family,
+/// `ENV_TOOL_MISSING`) keep today's detail: they are not download errors.
 pub fn env_failure_reason(err: &AppError) -> TxrRunReason {
     const PASSTHROUGH: &[&str] = &[
+        "ENV_LAYER_MANIFEST_INVALID",
+        "ENV_LAYER_ENTRY_INVALID",
+        "METHOD_ENTRYPOINT_MISSING",
+        "SANDBOX_UNAVAILABLE",
+        "ENV_TOOL_MISSING",
+    ];
+    // The download-failure codes with a plain detail (PLAN 1's table).
+    const PLAIN_CODES: &[&str] = &[
         "ENV_VERIFY_FAILED",
         "ENV_STAGING_TIMEOUT",
         "ENV_REF_HOST_UNALLOWED",
         "ENV_REPOSITORY_UNKNOWN",
         "ENV_KIND_INVALID",
         "ENV_DOWNLOAD_CANCELLED",
-        "ENV_LAYER_MANIFEST_INVALID",
-        "ENV_LAYER_ENTRY_INVALID",
-        "METHOD_ENTRYPOINT_MISSING",
-        "SANDBOX_UNAVAILABLE",
-        "ENV_TOOL_MISSING",
+        "ENV_IMAGE_TOOL_MISSING",
     ];
     let code = err.error_code();
     if PASSTHROUGH.contains(&code) || crate::modules::sandbox::config::RUNNER_CODES.contains(&code) {
@@ -233,9 +309,111 @@ pub fn env_failure_reason(err: &AppError) -> TxrRunReason {
             code: code.to_string(),
             detail: err.to_string(),
         }
+    } else if PLAIN_CODES.contains(&code) {
+        TxrRunReason {
+            code: code.to_string(),
+            detail: plain_env_detail(code, &err.to_string()),
+        }
     } else {
-        TxrRunReason::from_engine(EngineReasonCode::EnvUnready, err.to_string())
+        TxrRunReason::from_engine(
+            EngineReasonCode::EnvUnready,
+            plain_env_detail(EngineReasonCode::EnvUnready.as_str(), &err.to_string()),
+        )
     }
+}
+
+/// The plain detail of one env-download failure code (PLAN 1's table —
+/// bug-download-messages 1). `raw` is the machinery error text, used ONLY to
+/// classify `ENV_REPOSITORY_UNKNOWN` (the registry-unreachable story vs the
+/// not-found story vs the catch-all); the classification happens here, in
+/// the server, and the raw text itself goes to the app log.
+pub(crate) fn plain_env_detail(code: &str, raw: &str) -> String {
+    // The words oras's transports print when the registry cannot be reached
+    // (a DNS miss, a refused connection, a TCP error, a Go i/o timeout, a
+    // TLS handshake failure, an unreachable network). The audit list
+    // (bug-download-messages 4) adds the Go/curl timeouts and DNS/route/
+    // reset failures.
+    const REGISTRY_UNREACHABLE: [&str; 12] = [
+        "no such host",
+        "connection refused",
+        "dial tcp",
+        "i/o timeout",
+        "network is unreachable",
+        "context deadline exceeded",
+        "client.timeout exceeded",
+        "connection reset",
+        "no route to host",
+        "server misbehaving",
+        "temporary failure in name resolution",
+        "tls",
+    ];
+    // The registry answered, but not with the artifact.
+    const NOT_FOUND_PHRASES: [&str; 3] = ["not found", "manifest unknown", "name unknown"];
+    let plain = match code {
+        "ENV_REPOSITORY_UNKNOWN" => {
+            let lower = raw.to_ascii_lowercase();
+            // "tls" is a WORD, never a substring of a digest or a longer
+            // token; "404" is a standalone token (non-hex, non-digit
+            // neighbours) or part of "404 not found" — a sha256 running
+            // through "...404..." is no not-found signal.
+            let unreachable = REGISTRY_UNREACHABLE.iter().any(|w| {
+                if *w == "tls" {
+                    contains_ascii_word(&lower, w)
+                } else {
+                    lower.contains(w)
+                }
+            });
+            if unreachable {
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again."
+            } else if NOT_FOUND_PHRASES.iter().any(|w| lower.contains(w))
+                || contains_standalone_404(&lower)
+            {
+                "The method could not be downloaded: it was not found in the registry."
+            } else {
+                "The method could not be downloaded."
+            }
+        }
+        "ENV_STAGING_TIMEOUT" => {
+            "The method could not be downloaded: the download did not finish in time. Check the \
+             internet connection and run again."
+        }
+        "ENV_VERIFY_FAILED" => "The downloaded method did not match its record, so it was not used.",
+        "ENV_DOWNLOAD_CANCELLED" => "The method download was stopped.",
+        "ENV_REF_HOST_UNALLOWED" => {
+            "The method could not be downloaded: its address is not one the app downloads from."
+        }
+        "ENV_KIND_INVALID" => "The method's environment is not in a form the app can use.",
+        "ENV_IMAGE_TOOL_MISSING" => {
+            "The method could not be downloaded: the app's download tool is missing. Reinstall the app."
+        }
+        "ENV_UNREADY" => "The method's environment could not be prepared.",
+        _ => raw,
+    };
+    plain.to_string()
+}
+
+/// Whether `word` appears in `lower` as a standalone ASCII word (a non-
+/// alphanumeric neighbour on both sides): "tls" must read as a word, never
+/// as part of a digest or another token (bug-download-messages 4).
+fn contains_ascii_word(lower: &str, word: &str) -> bool {
+    lower.match_indices(word).any(|(i, _)| {
+        let before = lower[..i].chars().next_back();
+        let after = lower[i + word.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether "404" appears as a standalone token: a neighbour that is a hex
+/// digit (a sha256 or URL hex run flows through "404" unchanged) rules it
+/// out; a space/slash/colon neighbour counts ("404 Not Found", "…/404").
+fn contains_standalone_404(lower: &str) -> bool {
+    lower.match_indices("404").any(|(i, _)| {
+        let before = lower[..i].chars().next_back();
+        let after = lower[i + 3..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_hexdigit())
+            && !after.is_some_and(|c| c.is_ascii_hexdigit())
+    })
 }
 
 /// The typed failure reason of an executor error: the error's own code
@@ -2740,6 +2918,15 @@ struct MethodControl {
     skip: Arc<watch::Sender<bool>>,
 }
 
+/// One artifact's env-progress claim (bug-download-messages 4, audit round):
+/// the owning method id + the set of plans that polled the artifact and are
+/// therefore still "watching" it (the owner is one of them). The claim is
+/// dropped only when the last watcher's env phase ends.
+struct EnvProgressClaim {
+    owner: String,
+    watchers: std::collections::HashSet<String>,
+}
+
 impl MethodControl {
     fn new() -> Self {
         Self {
@@ -2777,6 +2964,20 @@ pub struct RunDrive {
     job_ids: Mutex<std::collections::HashMap<String, Uuid>>,
     /// The global-cap bump guard (DEC-6).
     cap_guard: Mutex<Option<GlobalCapGuard>>,
+    /// The one-line-per-env ownership (bug-download-messages 4, audit
+    /// round): keyed on (env_id, digest) — the artifact, not the env id alone
+    /// — because the SHARED BASE id (`base-r`/`base-py`) is shared by
+    /// DIFFERENT methods, and two saved models of one method at two layer
+    /// versions are different downloads. The owning method's plan holds the
+    /// artifact's progress frames; every other plan that polled the artifact
+    /// shows the waiting sentence and reads no bytes (the shared counter is
+    /// never read by two rows). The claim is the SET of plans that polled:
+    /// ownership is released only when the last poller of the artifact leaves
+    /// its env phase, so a departing owner can never hand the counter to a
+    /// plan that has been waiting (deterministic — no race on who owns).
+    env_progress_owner: Mutex<
+        std::collections::HashMap<(String, String), EnvProgressClaim>,
+    >,
     /// The run's ONE marker plan (single-marker-choice round 1a): computed at
     /// run start for learn runs, passed to every method's context (the
     /// no-list methods' marker sets + the records).
@@ -2880,6 +3081,62 @@ impl RunDrive {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(method_id.to_string(), job_id);
+    }
+
+    /// Claim the one-line-per-env ownership of `(env_id, digest)` for
+    /// `method_id` (bug-download-messages 4, audit round): the FIRST plan of
+    /// this run that polls the artifact in its env phase owns its progress;
+    /// `true` when the caller is the owner (or just claimed it), `false`
+    /// when another plan owns it (the caller shows the waiting sentence,
+    /// never the shared counter). Idempotent per plan: every poll repeats
+    /// the claim, and a plan that is already watching is never added twice
+    /// (the watcher set is what makes release order-independent — a departing
+    /// owner never hands the counter to a waiting plan).
+    fn claim_env_progress(&self, env_id: &str, digest: &str, method_id: &str) -> bool {
+        let mut owners = self
+            .env_progress_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::collections::hash_map::Entry;
+        match owners.entry((env_id.to_string(), digest.to_string())) {
+            Entry::Vacant(v) => {
+                let mut watchers = std::collections::HashSet::new();
+                watchers.insert(method_id.to_string());
+                v.insert(EnvProgressClaim {
+                    owner: method_id.to_string(),
+                    watchers,
+                });
+                true
+            }
+            Entry::Occupied(mut o) => {
+                let claim = o.get_mut();
+                if !claim.watchers.insert(method_id.to_string()) {
+                    // Already watching (an idempotent re-poll): the owner's
+                    // answer, or false for a plan that was watching before.
+                    return claim.owner == method_id;
+                }
+                false
+            }
+        }
+    }
+
+    /// This plan's env phase ended: it stops watching `(env_id, digest)`.
+    /// The claim survives while another plan still watches it — a waiting
+    /// plan never becomes the owner mid-download (deterministic), and the
+    /// artifact's next attempt in this run is claimed fresh once the last
+    /// watcher is gone.
+    fn release_env_progress(&self, env_id: &str, digest: &str, method_id: &str) {
+        let mut owners = self
+            .env_progress_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (env_id.to_string(), digest.to_string());
+        if let Some(claim) = owners.get_mut(&key) {
+            claim.watchers.remove(method_id);
+            if claim.watchers.is_empty() {
+                owners.remove(&key);
+            }
+        }
     }
 
     /// One state-machine step: patch the row, broadcast its `method` frame and
@@ -4025,6 +4282,7 @@ async fn start_run_inner(
         methods: Mutex::new(std::collections::HashMap::new()),
         job_ids: Mutex::new(std::collections::HashMap::new()),
         cap_guard: Mutex::new(cap_guard),
+        env_progress_owner: Mutex::new(std::collections::HashMap::new()),
         marker_plan,
     });
     // Pre-create the per-method control channels (a stop racing the spawn of a
@@ -5621,6 +5879,36 @@ impl RunDrive {
     }
 }
 
+/// The percent of one env poll (PLAN 4, bug-download-messages 4): `None`
+/// when the total is not a real size (0 or unknown) or the bytes have
+/// passed it; otherwise the ratio clamped to 0..100 — never an over-100
+/// read, never a percentage against a null/zero denominator.
+fn env_progress_pct(bytes: u64, total: u64) -> Option<f64> {
+    if total == 0 || bytes > total {
+        return None;
+    }
+    Some(((bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+/// The frame message of one env poll (PLAN 2 + 4, audit round): the owner's
+/// base/layer wording, or the waiting sentence of a later plan polling the
+/// same artifact — the SHARED BASE's sentence ("the shared base") for a base
+/// phase, the per-method layer's sentence for a layer phase.
+fn env_frame_message(owner: bool, base_phase: bool, method_id: &str) -> String {
+    if !owner {
+        return if base_phase {
+            ENV_PROGRESS_BASE_WAITING.to_string()
+        } else {
+            ENV_PROGRESS_WAITING.to_string()
+        };
+    }
+    if base_phase {
+        format!("{ENV_PROGRESS_BASE_MESSAGE_PREFIX}{method_id}")
+    } else {
+        format!("{ENV_PROGRESS_LAYER_MESSAGE_PREFIX}{method_id}")
+    }
+}
+
 /// The env phase: `downloading` while the base + layer `ensure` run (blocking
 /// on `spawn_blocking`), with the 500 ms status poll driving
 /// `bytes_downloaded` → row patch + `method`/`progress` frames. Stops cancel
@@ -5649,7 +5937,6 @@ async fn ensure_method_env(
     let layer_digest = layer.digest.clone();
     let layer_id = layer.env_id.clone();
     let base_id = env.base_id.clone();
-    let layer_size = env.layer_size.unwrap_or(0);
     let budget = crate::modules::sandbox::settings_cache::get(&drive.pool)
         .await
         .staging_budget();
@@ -5694,6 +5981,11 @@ async fn ensure_method_env(
     let env_poll = drive.env.clone();
     let base_r = base.clone();
     let layer_r = layer.clone();
+    // The failure payload's identifying copies: the provider's error carries
+    // neither the env id nor the source ref, and the orchestrator's one
+    // failure line names both (bug-download-messages audit 5).
+    let base_fail_r = base.clone();
+    let layer_fail_r = layer.clone();
     let budget_c = budget;
     // This method's stop signal for both calls: a stop below sets it, so a
     // call still waiting (on another method's download of the same env)
@@ -5701,13 +5993,26 @@ async fn ensure_method_env(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
     let ensure_task = tokio::task::spawn_blocking(move || {
-        let base_mount = env_ensure.ensure(&base_r, EnvKind::Base, budget_c, &stop_c)?;
-        let layer_mount = env_ensure.ensure(&layer_r, EnvKind::Layer, budget_c, &stop_c)?;
-        Ok::<_, AppError>((base_mount, layer_mount))
+        let base_mount = env_ensure
+            .ensure(&base_r, EnvKind::Base, budget_c, &stop_c)
+            .map_err(|error| EnvEnsureFailure {
+                env: base_fail_r,
+                error,
+            })?;
+        let layer_mount = env_ensure
+            .ensure(&layer_r, EnvKind::Layer, budget_c, &stop_c)
+            .map_err(|error| EnvEnsureFailure {
+                env: layer_fail_r,
+                error,
+            })?;
+        Ok::<_, EnvEnsureFailure>((base_mount, layer_mount))
     });
 
     let mut last_bytes = 0u64;
     let mut last_state = crate::modules::sandbox::method_env::MethodEnvState::NotDownloaded;
+    // Which artifact the last `last_bytes` belongs to (`None` = no poll yet):
+    // the base→layer switch resets the counter (PLAN 2).
+    let mut last_base_phase: Option<bool> = None;
     let mut base_logged = false;
     let mut ensure_task_handle = ensure_task;
     let phase = loop {
@@ -5725,23 +6030,64 @@ async fn ensure_method_env(
                         break EnvPhase::Ready(EnvFacts {
                             base,
                             layer,
-                            base_digest,
-                            layer_digest,
+                            base_digest: base_digest.clone(),
+                            layer_digest: layer_digest.clone(),
                             image: env.image.clone(),
                         });
                     }
-                    Ok(Err(e)) => break EnvPhase::Failed(saved_model_env_failure(plan, env, env_failure_reason(&e))),
+                    Ok(Err(f)) => {
+                        // The RAW machinery error goes to the app log only
+                        // (bug-download-messages 1, audit 5: ONCE, at warn —
+                        // info for a user stop — with the method id, the env
+                        // id, the source ref and the code); the user-facing
+                        // reason carries the code's plain detail.
+                        log_env_failure(&plan.method_id, &f.env.env_id, &f.env.oci_ref, &f.error);
+                        break EnvPhase::Failed(saved_model_env_failure(
+                            plan,
+                            env,
+                            env_failure_reason(&f.error),
+                        ));
+                    }
                     Err(e) => break EnvPhase::Failed(execution_failure_reason(&AppError::internal_error(format!("env ensure task join: {e}")))),
                 }
             }
             _ = tokio::time::sleep(ENV_POLL_INTERVAL) => {
-                let st = env_poll.status(&layer_id);
+                // The artifact being fetched right now: the shared base
+                // first (its status is the row's while it is not Ready),
+                // then the method's layer (bug-download-messages 2). The
+                // denominator is `None` when the list does not name the
+                // size (audit 8: the row is patched `None`, never a `Some(0)`
+                // — "N MB" only in the UI, never "N of 0 MB").
+                let base_st = env_poll.status(&base_id);
+                let base_ready =
+                    base_st.state == crate::modules::sandbox::method_env::MethodEnvState::Ready;
+                let (env_id, digest, bytes, state, size_total, base_phase) = if base_ready {
+                    let layer_st = env_poll.status(&layer_id);
+                    (
+                        &layer_id,
+                        &layer_digest,
+                        layer_st.bytes_downloaded,
+                        layer_st.state,
+                        env.layer_size,
+                        false,
+                    )
+                } else {
+                    (
+                        &base_id,
+                        &base_digest,
+                        base_st.bytes_downloaded,
+                        base_st.state,
+                        env.base_size,
+                        true,
+                    )
+                };
                 // The deferred downloading patch (see above): only a real
-                // fetch counts. The row's `phase` follows the state; the
-                // progress frames carry the env phase either way.
+                // fetch counts, base or layer. The row's `phase` follows
+                // the state; the progress frames carry the env phase either
+                // way.
                 if !downloading_patched
-                    && (st.bytes_downloaded > 0
-                        || st.state == crate::modules::sandbox::method_env::MethodEnvState::Downloading)
+                    && (bytes > 0
+                        || state == crate::modules::sandbox::method_env::MethodEnvState::Downloading)
                 {
                     downloading_patched = true;
                     let patch = MethodPatch {
@@ -5752,37 +6098,72 @@ async fn ensure_method_env(
                         tracing::warn!(method_id = %plan.method_id, error = %e, "execution engine: downloading patch failed");
                     }
                 }
-                if st.bytes_downloaded != last_bytes || st.state != last_state {
-                    let changed = st.bytes_downloaded.saturating_sub(last_bytes);
-                    last_bytes = st.bytes_downloaded;
-                    last_state = st.state;
+                // One line per artifact (PLAN 4, audit round): the first plan
+                // of this run that polls the artifact owns its counter; a
+                // later plan shows no bytes and the waiting sentence until
+                // the artifact is ready — and a NON-OWNER stays on the
+                // non-owner path (never an owner-style "downloading {method}"
+                // line, never a bytes patch of the shared counter, even from
+                // a `Ready` entry).
+                let owner = drive.claim_env_progress(env_id, digest, &plan.method_id);
+                if !owner {
+                    if state == crate::modules::sandbox::method_env::MethodEnvState::Downloading {
+                        drive
+                            .broadcast_progress(
+                                &plan.method_id,
+                                Some(TxrPhase::Env),
+                                None,
+                                Some(env_frame_message(false, base_phase, &plan.method_id)),
+                            )
+                            .await;
+                    }
+                } else if (state == crate::modules::sandbox::method_env::MethodEnvState::Downloading
+                    || bytes > 0)
+                    && (bytes != last_bytes
+                        || state != last_state
+                        || last_base_phase != Some(base_phase))
+                {
+                    // The owner's counter. The reset happens here — on the
+                    // base→layer switch and whenever the counter drops (a
+                    // new claim's counter): the new value is taken as the
+                    // baseline, so a jump or a drop between polls is never
+                    // rendered as a delta (PLAN 2). A cache hit or a queued
+                    // artifact (Ready with no bytes) sends NOTHING — no
+                    // frame on the first tick or on the base→layer switch
+                    // unless a download is in flight or bytes flowed (audit
+                    // 3, as on main).
+                    last_base_phase = Some(base_phase);
+                    last_bytes = bytes;
+                    last_state = state;
                     let patch = MethodPatch {
-                        bytes_downloaded: Some(st.bytes_downloaded),
+                        bytes_downloaded: Some(bytes),
+                        bytes_total: size_total,
+                        // An unknown size is written as NULL (audit 8) — never
+                        // a `Some(0)`: the F row reads "N MB" only, and the
+                        // row's denominator is never a fabricated zero.
+                        bytes_total_null: size_total.is_none(),
                         ..Default::default()
                     };
                     if let Err(e) = drive.patch(&plan.method_id, patch).await {
                         tracing::warn!(method_id = %plan.method_id, error = %e, "execution engine: byte patch failed");
                     }
-                    let pct = if layer_size > 0 {
-                        Some((st.bytes_downloaded as f64 / layer_size as f64) * 100.0)
-                    } else {
-                        None
-                    };
+                    // The percentage is sent only when the total is a real
+                    // size and the bytes have not passed it (PLAN 4):
+                    // otherwise no percentage, never an over-100 read.
+                    let pct = env_progress_pct(bytes, size_total.unwrap_or(0));
                     drive
                         .broadcast_progress(
                             &plan.method_id,
                             Some(TxrPhase::Env),
                             pct,
-                            Some(format!("downloading {} ({changed} bytes since last poll)", plan.method_id)),
+                            Some(env_frame_message(true, base_phase, &plan.method_id)),
                         )
                         .await;
                 }
-                // The base download's own line (the shared base is never a row
-                // counter — the row's bytes are the method's layer): the line
-                // lands ONCE per env phase when the base turns ready (the
-                // provider's cache makes later attempts instant).
+                // The base download's own line: the line lands ONCE per env
+                // phase when the base turns ready (the provider's cache
+                // makes later attempts instant).
                 if !base_logged {
-                    let base_st = env_poll.status(&base_id);
                     if base_st.state == crate::modules::sandbox::method_env::MethodEnvState::Ready {
                         base_logged = true;
                         drive
@@ -5821,6 +6202,13 @@ async fn ensure_method_env(
     // was issued; the attempt's worker joins within the provider's own
     // CANCEL_JOIN_TIMEOUT) — the task handle is dropped, its result never
     // read, which is the honest post-cancel state.
+    // The one-line-per-artifact claims are released either way: this plan's
+    // env phase is over. The claim survives while another plan of this run
+    // still watches the artifact (a waiting plan never becomes the owner
+    // mid-download — deterministic), and is dropped when the last watcher
+    // leaves, so the artifact's next attempt is claimed fresh.
+    drive.release_env_progress(&base_id, &base_digest, &plan.method_id);
+    drive.release_env_progress(&layer_id, &layer_digest, &plan.method_id);
     phase
 }
 
@@ -5852,8 +6240,8 @@ fn saved_model_env_failure(
         .unwrap_or_else(|| plan.version.clone());
     TxrRunReason {
         detail: format!(
-            "This saved model was trained with {} {version}; {what} ({})",
-            plan.label, reason.detail
+            "This saved model was trained with {} {version}; {what}",
+            plan.label,
         ),
         code: reason.code,
     }
@@ -6763,6 +7151,326 @@ mod tests {
         );
     }
 
+    /// bug-download-messages 1 (PLAN 1): every download-failure code maps to
+    /// its OWN plain sentence — never the raw machinery text, no "oras", no
+    /// path, no "failed:" — and the `ENV_REPOSITORY_UNKNOWN` classification
+    /// tells the registry-unreachable story from the not-found story.
+    #[test]
+    fn env_failure_reason_details_are_plain_per_code() {
+        let raw_oras = "/data/txr/bin/oras` failed: dial tcp 5.188.86.42:443: i/o timeout";
+        let cases: &[(&str, &str, &str)] = &[
+            // (code, raw text, expected detail)
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "`/usr/bin/oras` failed: no such host registry.example",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "oras pull: failed to resolve: dial tcp 10.0.0.1:443: connection refused",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "dial tcp: lookup ghcr.io on 127.0.0.53:53: no such host",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "Get \"https://ghcr.io/v2/\": dial tcp 1.2.3.4:443: i/o timeout",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "error during connect: TLS handshake timeout",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "network is unreachable",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            // The audit-round unreachable texts (bug-download-messages 4):
+            // each one alone gives the unreachable sentence.
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "context deadline exceeded",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "client.timeout exceeded while awaiting headers",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "connection reset by peer",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "no route to host",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "server misbehaving",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "temporary failure in name resolution",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "manifest unknown: manifest unknown",
+                "The method could not be downloaded: it was not found in the registry.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "GET https://ghcr.io/v2/.../manifests/...: 404 Not Found",
+                "The method could not be downloaded: it was not found in the registry.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "name unknown: repository tinnlab/txr-method-env-layers not known",
+                "The method could not be downloaded: it was not found in the registry.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "not found",
+                "The method could not be downloaded: it was not found in the registry.",
+            ),
+            // The token rules (audit 4): a sha256 running through "404" is no
+            // not-found signal, and "tls" inside a digest or another token is
+            // no TLS failure — both give the generic sentence.
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "fetch failed for sha256:aa404bbccddeeff00112233445566778899aabbccddeeff0011223344556677",
+                "The method could not be downloaded.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "fetch failed for sha256:tls00112233445566778899aabbccddeeff00112233445566778899aabb",
+                "The method could not be downloaded.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "the stand-in answered with a made-up sentence",
+                "The method could not be downloaded.",
+            ),
+            (
+                "ENV_STAGING_TIMEOUT",
+                "`/usr/bin/oras` did not complete within 120s and was killed; last output: ...",
+                "The method could not be downloaded: the download did not finish in time. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_VERIFY_FAILED",
+                "sha256 mismatch: /data/cache/aa unlike the pinned bb",
+                "The downloaded method did not match its record, so it was not used.",
+            ),
+            (
+                "ENV_DOWNLOAD_CANCELLED",
+                "the environment download was cancelled; last output: ...",
+                "The method download was stopped.",
+            ),
+            (
+                "ENV_REF_HOST_UNALLOWED",
+                "ref host evil.example.com is not one the app downloads from",
+                "The method could not be downloaded: its address is not one the app downloads from.",
+            ),
+            (
+                "ENV_KIND_INVALID",
+                "env rx-1 is not a base",
+                "The method's environment is not in a form the app can use.",
+            ),
+            (
+                "ENV_IMAGE_TOOL_MISSING",
+                "`oras` is not installed (looked in <app_data>/bin and PATH)",
+                "The method could not be downloaded: the app's download tool is missing. Reinstall the app.",
+            ),
+        ];
+        for (code, raw, expected) in cases {
+            let err = AppError::new(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                *code,
+                *raw,
+            );
+            let reason = env_failure_reason(&err);
+            assert_eq!(reason.code, *code, "{code}");
+            assert_eq!(reason.detail, *expected, "{code}: {raw}");
+            assert!(
+                !reason.detail.contains("oras"),
+                "no tool name in the detail for {code}: {}",
+                reason.detail
+            );
+            assert!(
+                !reason.detail.contains('/'),
+                "no path in the detail for {code}: {}",
+                reason.detail
+            );
+            assert!(
+                !reason.detail.contains("failed:"),
+                "no raw failure words in the detail for {code}: {}",
+                reason.detail
+            );
+        }
+
+        // The one-code table boundary: `ENV_TOOL_MISSING` (an older spelling
+        // no provider emits; kept passthrough) and the non-download codes
+        // keep today's raw detail — they are not download errors.
+        let old_tool = AppError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "ENV_TOOL_MISSING",
+            "`oras` is not installed",
+        );
+        assert_eq!(env_failure_reason(&old_tool).detail, "`oras` is not installed");
+        let layer = AppError::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "ENV_LAYER_MANIFEST_INVALID",
+            "manifest bytes are bad",
+        );
+        assert_eq!(env_failure_reason(&layer).detail, "manifest bytes are bad");
+
+        // The fallback: an unknown code is the engine's ENV_UNREADY with the
+        // plain sentence (never the raw text), and the raw text used above
+        // would not leak even under the old path's classification.
+        let stray = AppError::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "SOME_NEW_PROVIDER_CODE",
+            raw_oras,
+        );
+        let reason = env_failure_reason(&stray);
+        assert_eq!(reason.code, "ENV_UNREADY");
+        assert_eq!(reason.detail, "The method's environment could not be prepared.");
+    }
+
+    /// bug-download-messages 4 (PLAN 4): the percentage is sent only when
+    /// the total is a real size and the bytes have not passed it; the ratio
+    /// never leaves 0..100.
+    #[test]
+    fn env_progress_pct_is_none_outside_zero_to_total_and_clamped() {
+        assert_eq!(env_progress_pct(0, 0), None, "total 0 → no percentage");
+        assert_eq!(env_progress_pct(50, 0), None, "total 0 → no percentage");
+        assert_eq!(env_progress_pct(300, 250), None, "bytes over total → no percentage");
+        assert_eq!(env_progress_pct(160 * 1024 * 1024, 250 * 1024 * 1024), Some(64.0));
+        assert_eq!(env_progress_pct(250 * 1024 * 1024, 250 * 1024 * 1024), Some(100.0));
+        assert_eq!(env_progress_pct(0, 250 * 1024 * 1024), Some(0.0));
+    }
+
+    /// bug-download-messages 2/4 (PLAN 2 + 4): the frame message is the
+    /// owner's base/layer wording, or the waiting sentence of a later plan
+    /// of the same env id.
+    #[test]
+    fn env_frame_message_names_the_artifact_or_the_wait() {
+        assert_eq!(
+            env_frame_message(true, true, "landmark-cox-current"),
+            "downloading the shared base for landmark-cox-current"
+        );
+        assert_eq!(
+            env_frame_message(true, false, "landmark-cox-current"),
+            "downloading landmark-cox-current"
+        );
+        assert_eq!(
+            env_frame_message(false, true, "landmark-cox-current"),
+            ENV_PROGRESS_BASE_WAITING,
+            "a non-owner of the SHARED BASE (another method of the family) waits on the base itself"
+        );
+        assert_eq!(
+            env_frame_message(false, false, "landmark-cox-current"),
+            ENV_PROGRESS_WAITING,
+            "a non-owner of the layer waits for the same method's download"
+        );
+    }
+
+    /// bug-download-messages 1 + audit 5: the RAW machinery error goes to the
+    /// app log — at warn, ONCE, with the method id, the env id, the source
+    /// (oci ref) and the code (no duplicate raw text) — while a USER STOP
+    /// (`ENV_DOWNLOAD_CANCELLED`) logs at INFO, not warn. The reason itself
+    /// never carries it (the app-log line is its only user-facing route).
+    #[test]
+    fn env_failure_raw_error_goes_to_the_app_log() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_target(true)
+            .finish();
+        let raw =
+            "`/data/txr/bin/oras` failed: dial tcp 5.188.86.42:443: i/o timeout (last output: eof)";
+        let err = AppError::new(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "ENV_REPOSITORY_UNKNOWN",
+            raw,
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            // The warm-up registers the failure callsite and the rebuild
+            // recomputes the process-global interest against this scoped
+            // subscriber — a parallel sibling test's first visit (no scoped
+            // subscriber on its thread) cannot silently disable this scope's
+            // events (bug-download-messages audit 9).
+            let warm = AppError::new(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "ENV_REPOSITORY_UNKNOWN",
+                "the warm-up error text",
+            );
+            log_env_failure("landmark-cox-current", "base-r", "ghcr.io/tinnlab/txresbench-env", &warm);
+            tracing::callsite::rebuild_interest_cache();
+            log_env_failure("landmark-cox-current", "base-r", "ghcr.io/tinnlab/txresbench-env", &err);
+            let cancelled = AppError::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                crate::modules::sandbox::method_env::ENV_DOWNLOAD_CANCELLED_CODE,
+                "the environment download was cancelled",
+            );
+            log_env_failure(
+                "landmark-cox-current",
+                "landmark-cox-current",
+                "ghcr.io/tinnlab/txr-method-env-layers@sha256:aa",
+                &cancelled,
+            );
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("landmark-cox-current"), "method id logged: {out}");
+        assert!(out.contains("base-r"), "env id logged: {out}");
+        assert!(
+            out.contains("ghcr.io/tinnlab/txresbench-env"),
+            "the source ref is logged: {out}"
+        );
+        assert!(out.contains("ENV_REPOSITORY_UNKNOWN"), "code logged: {out}");
+        assert!(out.contains(&raw.to_string()), "the raw error text is logged: {out}");
+        // The raw text is logged ONCE: the `error=` field, never also in the
+        // message (the message is the constant).
+        assert_eq!(out.matches(&raw.to_string()).count(), 1, "raw error once: {out}");
+        assert!(out.contains("WARN"), "a real failure is a warn: {out}");
+        assert!(
+            out.contains("INFO") && out.contains("ENV_DOWNLOAD_CANCELLED"),
+            "a user stop is an info, not a warn: {out}"
+        );
+    }
+
     #[test]
     fn per_method_cpus_is_the_lane_floor() {
         assert_eq!(per_method_cpus(8, 3), 2, "floor(8/3)");
@@ -7236,6 +7944,287 @@ mod tests {
         );
     }
 
+    /// bug-download-messages 2 (PLAN 2) + audit 8: while the shared base is
+    /// not ready the row carries the BASE's bytes with `bytes_total: None`
+    /// (this list has no `bases` record — an unknown size is written as
+    /// `None` from the poll, never a `Some(0)`; the UI reads "N MB" only);
+    /// once the base turns ready the row switches to the LAYER's bytes
+    /// against the manifest size.
+    #[tokio::test]
+    async fn env_poll_shows_base_bytes_then_layer_bytes() {
+        let _g = rootfs::scoped_data_root(test_data_dir("env-poll-base-layer"));
+        let pool = merged_pool().await;
+        let runtime = Arc::new(RunRuntime::new());
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(3500)));
+        // The base downloads first (its fake 64 KiB/s: 90 KiB turns ready in
+        // ~1.4 s), then the layer for the rest of the phase.
+        env.set(
+            "base-r",
+            EnvPolicy::Downloading {
+                total: 90 * 1024,
+            },
+        );
+        env.set(
+            "landmark-cox-current",
+            EnvPolicy::Downloading {
+                total: 250 * 1024 * 1024,
+            },
+        );
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let req = cohort_run_request(&["landmark-cox-current"], 1, true);
+        let summary = start_run(pool.clone(), runtime, env, executor, owner(), req)
+            .await
+            .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let entry = crate::modules::method_list::builtin()
+            .env_for("landmark-cox-current")
+            .expect("entry");
+        let mut saw_base = false;
+        let mut saw_layer = false;
+        for _ in 0..150 {
+            let methods = repo.methods_for_run(summary.id).await.expect("methods");
+            if let Some(m) = methods.first() {
+                if m.bytes_downloaded > 0 && m.bytes_total.is_none() {
+                    saw_base = true;
+                }
+                if m.bytes_downloaded > 0 && m.bytes_total == Some(entry.size_bytes as i64) {
+                    saw_layer = true;
+                }
+            }
+            if saw_base && saw_layer {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            saw_base,
+            "the base's bytes were the row's while the base was downloading \
+             (denominator None = size not listed, never Some(0))"
+        );
+        assert!(
+            saw_layer,
+            "the row switched to the layer's bytes against the manifest size"
+        );
+        let row = wait_terminal(&repo, summary.id).await;
+        assert_eq!(row.status().expect("parses"), TxrRunStatus::Finished);
+        let methods = repo.methods_for_run(summary.id).await.expect("methods");
+        assert_eq!(methods[0].state, "finished");
+    }
+
+    /// bug-download-messages 4 (PLAN 4, audit round): two plans of one run
+    /// sharing ONE artifact (two saved models of one method at the same
+    /// layer version, and the shared base) give ONE progress line — exactly
+    /// one row polls/pushes the shared counter, the other shows no bytes and
+    /// carries the waiting frame message (pinned by `env_frame_message`'s
+    /// own test). The claim is keyed on (env_id, digest) so a different
+    /// layer file is its own download; here BOTH files are the same, so the
+    /// claims collide. Deterministic: the watcher set makes the outcome
+    /// independent of who releases first (the audit's race — a departing
+    /// owner used to hand the counter to the waiting plan).
+    #[tokio::test]
+    async fn two_plans_of_one_env_share_one_progress_counter() {
+        let root = test_data_dir("env-shared-counter");
+        let _ = std::fs::remove_dir_all(&root);
+        let _g = rootfs::scoped_data_root(root.clone());
+        let pool = merged_pool().await;
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(1500)));
+        env.set(
+            "landmark-cox-current",
+            EnvPolicy::Downloading {
+                total: 250 * 1024 * 1024,
+            },
+        );
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let (host, _) = host_and_other_arch();
+        let method = "landmark-cox-current";
+        // The SAME layer file (and the same base file) for both models: the
+        // two plans wait for ONE download of ONE artifact, so exactly one
+        // owns the counter (a different layer digest would be a separate
+        // download with its own claim — not the shared-counter case).
+        let layer = "3c".repeat(32);
+        let base = "2b".repeat(32);
+        let assets = vec![
+            saved_model(&root, "m-old", method, &layer, &base, Some(host)),
+            saved_model(&root, "m-new", method, &layer, &base, Some(host)),
+        ];
+        let summary = start_run(
+            pool.clone(),
+            Arc::new(RunRuntime::new()),
+            env,
+            executor,
+            owner(),
+            reuse_request(assets),
+        )
+        .await
+        .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let _ = wait_terminal(&repo, summary.id).await;
+        let rows = repo.methods_for_run(summary.id).await.expect("methods");
+        assert_eq!(rows.len(), 2);
+        let with_bytes = rows.iter().filter(|r| r.bytes_downloaded > 0).count();
+        let without_bytes = rows.iter().filter(|r| r.bytes_downloaded == 0).count();
+        assert_eq!(
+            with_bytes, 1,
+            "exactly one plan owns the shared counter; the rows' bytes: {:?}",
+            rows.iter()
+                .map(|r| (r.method_id.clone(), r.bytes_downloaded))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            without_bytes, 1,
+            "the other plan shows no bytes: {:?}",
+            rows.iter()
+                .map(|r| (r.method_id.clone(), r.bytes_downloaded))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            rows.iter().all(|r| r.state == "finished"),
+            "both models ran (the second waited for the env, never failed): {:?}",
+            rows.iter()
+                .map(|r| (r.method_id.clone(), r.state.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// bug-download-messages 4 (audit round): the SHARED BASE is claimed on
+    /// (base id, digest) and two DIFFERENT methods of one language family
+    /// that are both in their env phase give ONE base-owner frame
+    /// ("downloading the shared base for …") and ONE base-waiter frame
+    /// ("waiting: the shared base is downloading" — never "another model of
+    /// this method", the base is not this method's own). Each method then
+    /// owns its own layer.
+    #[tokio::test]
+    async fn two_methods_share_one_base_one_waits() {
+        let _g = rootfs::scoped_data_root(test_data_dir("env-shared-base"));
+        let pool = merged_pool().await;
+        let runtime = Arc::new(RunRuntime::new());
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(1500)));
+        // The base download is still in flight through both 500 ms polls
+        // (128 KiB at the fake 64 KiB/s = 2 s > the 1.5 s ensure delay).
+        env.set(
+            "base-r",
+            EnvPolicy::Downloading {
+                total: 128 * 1024,
+            },
+        );
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let req = cohort_run_request(&["landmark-cox-current", "cox-baseline-delta"], 2, true);
+        let summary = start_run(pool.clone(), runtime.clone(), env, executor, owner(), req)
+            .await
+            .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let mut rx = runtime.subscribe(summary.id).expect("under cap → Some");
+        let _ = wait_terminal(&repo, summary.id).await;
+        let mut env_frames: Vec<String> = Vec::new();
+        while let Ok(Ok(event)) = rx.try_recv() {
+            let dbg = format!("{event:?}");
+            // The SSE `progress` events (the env poll's frames); the debug
+            // view carries the payload's JSON in the `data` field.
+            if dbg.contains("event: progress") {
+                env_frames.push(dbg);
+            }
+        }
+        let owner_frames: Vec<&String> = env_frames
+            .iter()
+            .filter(|d| d.contains("downloading the shared base for "))
+            .collect();
+        let waiter_frames: Vec<&String> = env_frames
+            .iter()
+            .filter(|d| d.contains(ENV_PROGRESS_BASE_WAITING))
+            .collect();
+        assert!(
+            !owner_frames.is_empty(),
+            "one method owns the shared base's counter: {env_frames:#?}"
+        );
+        assert!(
+            !waiter_frames.is_empty(),
+            "the other method waits on the shared base: {env_frames:#?}"
+        );
+        // The owner and the waiter are ONE method each (the poll repeats its
+        // frame per changed tick — the method set is what the claim pins).
+        let owner_names: std::collections::HashSet<&str> = owner_frames
+            .iter()
+            .map(|d| {
+                if d.contains("landmark-cox-current") {
+                    "landmark-cox-current"
+                } else {
+                    "cox-baseline-delta"
+                }
+            })
+            .collect();
+        let waiter_names: std::collections::HashSet<&str> = waiter_frames
+            .iter()
+            .map(|d| {
+                if d.contains("landmark-cox-current") {
+                    "landmark-cox-current"
+                } else {
+                    "cox-baseline-delta"
+                }
+            })
+            .collect();
+        assert_eq!(owner_names.len(), 1, "one base-owner: {env_frames:#?}");
+        assert_eq!(waiter_names.len(), 1, "one base-waiter: {env_frames:#?}");
+        assert!(
+            owner_names != waiter_names,
+            "the waiter is a DIFFERENT method: {env_frames:#?}"
+        );
+        assert!(
+            env_frames
+                .iter()
+                .all(|d| !d.contains(&ENV_PROGRESS_WAITING)),
+            "a non-owner of the base never reads the per-method layer waiting line: {env_frames:#?}"
+        );
+        let rows = repo.methods_for_run(summary.id).await.expect("methods");
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().all(|r| r.state == "finished"),
+            "both methods ran: {:?}",
+            rows.iter()
+                .map(|r| (r.method_id.clone(), r.state.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// bug-download-messages 4 (audit 3): a CACHED base and layer (Ready, no
+    /// bytes) send NO "downloading" frame — no frame on the first tick, no
+    /// frame on the base→layer switch unless a download is in flight or
+    /// bytes flowed (as on main).
+    #[tokio::test]
+    async fn cached_base_and_layer_send_no_downloading_frame() {
+        let _g = rootfs::scoped_data_root(test_data_dir("env-cached-no-frame"));
+        let pool = merged_pool().await;
+        let runtime = Arc::new(RunRuntime::new());
+        // No policies → both artifacts are Ready from the first poll (the
+        // cache hit); the delay keeps the env phase alive across the 500 ms
+        // polls so the poll's gating is what is under test.
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(1500)));
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let req = cohort_run_request(&["landmark-cox-current"], 1, true);
+        let summary = start_run(pool.clone(), runtime.clone(), env, executor, owner(), req)
+            .await
+            .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let mut rx = runtime.subscribe(summary.id).expect("under cap → Some");
+        let _ = wait_terminal(&repo, summary.id).await;
+        let mut env_frames: Vec<String> = Vec::new();
+        while let Ok(Ok(event)) = rx.try_recv() {
+            let dbg = format!("{event:?}");
+            if dbg.contains("event: progress") {
+                env_frames.push(dbg);
+            }
+        }
+        assert!(
+            env_frames.is_empty(),
+            "a cache hit sends no env progress frame at all: {env_frames:#?}"
+        );
+        let row = repo.methods_for_run(summary.id).await.expect("methods");
+        assert_eq!(row[0].state, "finished");
+    }
+
     #[tokio::test]
     async fn a_finished_train_method_records_its_timing_sample() {
         // qa-fixes2 ITEM-6 (R2-3): the estimate calibration memory — a
@@ -7540,6 +8529,11 @@ mod tests {
         assert_eq!(row.env_arch.as_deref(), Some(host));
         assert_eq!(row.env_layer_tag, asset.env.layer_tag, "the model's recorded tag");
         assert_eq!(row.env_base_tag, None);
+        // bug-download-messages 4: the denominator of an unknown-size
+        // artifact is written by the env poll when it runs (0 — the UI then
+        // reads "N MB" only); here the stub env answers before the first
+        // 500 ms poll (the `biased` ensure arm wins), so the row keeps the
+        // insert's null — the honest unchanged record of a no-poll phase.
         assert_eq!(row.bytes_total, None, "the list does not know the old file's size");
     }
 
