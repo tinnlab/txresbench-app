@@ -67,7 +67,7 @@ export interface SingleMarkerOption {
 export interface SingleMarkerFacts {
   /** The group shows: file in, n ≥ 1, and more than one main marker. */
   visible: boolean
-  /** The fitting no-list single/multi count ("{n} of the methods that fit use fewer"). */
+  /** The fitting no-list single/multi count ("{n} methods take fewer"). */
   n: number
   /** The file's main-marker count ("your file has {k} markers"). */
   k: number
@@ -107,12 +107,15 @@ const GROUP_OWN_REASON_CODES: ReadonlySet<string> = new Set([
  * rule (marker-choice-leave-out): the three plan refusals, plus a
  * `MARKER_COUNT_UNMET` on a file that gives the method AT LEAST what it
  * takes (`file_markers >= expected` — `markerCountNeedsMoreMarkers` false).
- * Such a count-unmet can only come from the plan's own slice at step 3
- * (where the ranking that fills the order in is step 4's authority): with
- * the file having enough markers, no plan would make the count fit for an
- * in-question method. A genuine "the file has FEWER markers than the method
- * takes" (a `multi` 5 on a 3-marker file) is NOT the group's own — that
- * method is the step-3 count refusal, and never in the question anyway.
+ * Such a count-unmet can only come from a plan whose slice is shorter than
+ * the method's count — the step-3 mode-only `chosen` block used to plan
+ * only the chosen marker (one-marker slice) before the server's step-3
+ * chosen fix, and a step-4 ranking that offers fewer than k still does:
+ * with the file having enough markers, no truthful plan would make the
+ * count fit for an in-question method. A genuine "the file has FEWER
+ * markers than the method takes" (a `multi` 5 on a 3-marker file) is NOT
+ * the group's own — that method is the step-3 count refusal, and never in
+ * the question anyway.
  */
 function isGroupOwnAnswerCause(
   reason: { code: string; params?: unknown },
@@ -209,12 +212,12 @@ export function singleMarkerFacts(
 
 /**
  * The group's question (the brief's bytes): "Your file has {k} markers, but
- * {n} of the methods that fit use fewer. Which markers should they use?" —
- * at n = 1 the singular "it" replaces "they".
+ * {n} methods take fewer. Which markers should they use?" — at n = 1 the
+ * singular "it" replaces "they" and the sentence says "1 method takes fewer".
  */
 export function singleMarkerQuestion(facts: SingleMarkerFacts): string {
   if (facts.n === 1) {
-    return `Your file has ${facts.k} markers, but 1 of the methods that fit uses fewer. Which markers should it use?`
+    return `Your file has ${facts.k} markers, but 1 method takes fewer. Which markers should it use?`
   }
-  return `Your file has ${facts.k} markers, but ${facts.n} of the methods that fit use fewer. Which markers should they use?`
+  return `Your file has ${facts.k} markers, but ${facts.n} methods take fewer. Which markers should they use?`
 }

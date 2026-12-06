@@ -1597,7 +1597,7 @@ describe('StudyPage single-marker-choice round 2', () => {
     const group = await screen.findByTestId('txr-intake-study-single-marker')
     expect(group.textContent).toContain('Methods that pick markers from your file')
     expect(group.textContent).toContain(
-      'Your file has 2 markers, but 1 of the methods that fit uses fewer. Which markers should it use?',
+      'Your file has 2 markers, but 1 method takes fewer. Which markers should it use?',
     )
     expect(screen.getByTestId('txr-intake-single-marker-recommended').textContent).toBe(
       'Recommended',
@@ -1771,7 +1771,7 @@ describe('StudyPage single-marker-choice round 2', () => {
     expect(screen.queryByTestId('txr-intake-study-single-marker')).toBeNull()
   })
 
-  it('a multi no-list method still gives the n = 1 question ("uses fewer")', async () => {
+  it('a multi no-list method still gives the n = 1 question ("takes fewer")', async () => {
     api.list.mockResolvedValue({ methods: [summaryOf('m-fit', 'multi', 2)], total: 1 } as never)
     // Two markers is exactly multi 2's count: it fits but is NOT in the
     // question (the group shows only methods that take fewer).
@@ -1780,7 +1780,7 @@ describe('StudyPage single-marker-choice round 2', () => {
     await answerOneGroup()
     const group = await screen.findByTestId('txr-intake-study-single-marker')
     expect(group.textContent).toContain(
-      'Your file has 3 markers, but 1 of the methods that fit uses fewer. Which markers should it use?',
+      'Your file has 3 markers, but 1 method takes fewer. Which markers should it use?',
     )
   })
 
@@ -1818,7 +1818,7 @@ describe('StudyPage single-marker-choice round 2', () => {
     await answerOneGroup()
     const group = await screen.findByTestId('txr-intake-study-single-marker')
     expect(group.textContent).toContain(
-      'Your file has 3 markers, but 2 of the methods that fit use fewer. Which markers should they use?',
+      'Your file has 3 markers, but 2 methods take fewer. Which markers should they use?',
     )
     // The panel fits all three (no left-out rows: the list says None).
     await waitFor(() => {

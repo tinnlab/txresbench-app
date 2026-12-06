@@ -1604,26 +1604,83 @@ fn planned_resolution<'a>(
     // the methods the question names (`in_marker_question`) and EVERY other
     // no-list method keeps the no-plan verdicts — an exactly-k / any method
     // is not in the question, it fits with the file's own markers at step 3
-    // and the ranking fills the order in at step 4. Step 4's block always
-    // carries the ranking facts — and, when its `top`/`offered` are empty
-    // (a ranking answer with nothing offered, or the UI's known-failure
-    // `leave_out` block), the explicit `source: step4` says so: it is
-    // evaluated through `plan_markers` (marker-choice-leave-out audit — the
-    // shared slice over an empty ranking IS Ranked's verdict), never through
-    // this step-3 branch.
+    // and the ranking fills the order in at step 4. `Chosen` gets its
+    // step-3 planned set computed here too (there is no ranking yet to fill
+    // the order in): a chosen marker the file lacks is today's
+    // `MARKER_NOT_IN_FILE` refusal, and a marker in the file plans the
+    // chosen marker first, then the file's OTHER main markers (in `mains`
+    // order — deduplicated, companions excluded) up to the method's
+    // declared count (single = 1, multi = count), so a multi-k method fits
+    // when the file has at least k main markers and gets the normal
+    // `MARKER_COUNT_UNMET` only when the file has fewer. Step 4's block
+    // always carries the ranking facts — and, when its `top`/`offered` are
+    // empty (a ranking answer with nothing offered, or the UI's
+    // known-failure `leave_out` block), the explicit `source: step4` says
+    // so: it is evaluated through `plan_markers` (marker-choice-leave-out
+    // audit — the shared slice over an empty ranking IS Ranked's verdict),
+    // never through this step-3 branch.
     if block.source != Some(crate::modules::execution_engine::marker_rank::PlanSource::Step4)
-        && matches!(block.mode, crate::modules::execution_engine::marker_rank::PlanMode::LeaveOut)
+        && matches!(
+            block.mode,
+            crate::modules::execution_engine::marker_rank::PlanMode::LeaveOut
+                | crate::modules::execution_engine::marker_rank::PlanMode::Chosen
+        )
         && block.top.is_none()
         && block.offered.is_none()
         && block.error.is_none()
     {
-        if marker_rank::in_marker_question(kind, count, mains.len()) {
-            return Some((
-                Vec::new(),
-                vec![reason_of(ReasonCode::MarkersLeftOut, BTreeMap::new())],
-            ));
+        if matches!(block.mode, crate::modules::execution_engine::marker_rank::PlanMode::LeaveOut) {
+            if marker_rank::in_marker_question(kind, count, mains.len()) {
+                return Some((
+                    Vec::new(),
+                    vec![reason_of(ReasonCode::MarkersLeftOut, BTreeMap::new())],
+                ));
+            }
+            return None;
         }
-        return None;
+        // Chosen at step 3 (the same mode-only guard): the chosen marker not
+        // among the file's main markers keeps today's refusal; in the file,
+        // the step-3 planned set is the chosen marker first, then the file's
+        // other main markers (deduplicated, companions excluded, `mains`
+        // order) up to the declared count — the ranking that step 4 will
+        // fill the order in with is not known yet, so the file's own mains
+        // stand in. `any` has no declared count and keeps plan_markers'
+        // verdict (the chosen marker alone; no count rule for it), `panel`
+        // never reaches this branch (not a no-list kind).
+        if matches!(kind, MarkerKind::Single | MarkerKind::Multi) {
+            let chosen = block.marker.clone().unwrap_or_default();
+            if !mains.iter().any(|m| m == &chosen) {
+                return Some((
+                    Vec::new(),
+                    vec![reason_of(
+                        ReasonCode::MarkerNotInFile,
+                        BTreeMap::from([("marker".to_string(), serde_json::Value::String(chosen))]),
+                    )],
+                ));
+            }
+            let declared = match kind {
+                MarkerKind::Single => 1usize,
+                _ => count as usize,
+            };
+            let mut used: Vec<&'a InventoryMarker> = Vec::new();
+            if let Some(mk) = inv.markers.iter().find(|mk| mk.key == chosen) {
+                used.push(mk);
+            }
+            for name in &mains {
+                if used.len() >= declared {
+                    break;
+                }
+                if name == &chosen {
+                    continue;
+                }
+                if let Some(mk) = inv.markers.iter().find(|mk| &mk.key == name) {
+                    if !used.iter().any(|u| std::ptr::eq(*u, mk)) {
+                        used.push(mk);
+                    }
+                }
+            }
+            return Some((used, Vec::new()));
+        }
     }
     match marker_rank::plan_markers(kind, count, &mains, block) {
         Ok(names) => {
@@ -3475,6 +3532,117 @@ mod tests {
         mreq2.marker_plan = Some(ranked_block(vec!["M2", "M1"]));
         let v = verdict_of(&multi, &mreq2, "fx-multi");
         assert_eq!(v.status, EligibilityStatus::CanRun, "{:?}", count_codes(&v));
+    }
+
+    /// The step-3 mode-only `chosen` block (no ranking facts — the ranking is
+    /// step 4's): the planned set is the chosen marker first, then the file's
+    /// OTHER main markers up to the declared count, so a no-list method fits
+    /// when the file has at least its count of main markers and the count
+    /// refusal appears only when the file has fewer. `any` keeps today's
+    /// verdict (the chosen marker alone; no count rule), and a chosen marker
+    /// the file lacks keeps the `MARKER_NOT_IN_FILE` refusal.
+    #[test]
+    fn step3_chosen_plans_the_chosen_marker_then_the_files_other_mains() {
+        use crate::modules::execution_engine::marker_rank::{PlanBlock, PlanMode};
+        let single = one_method_catalogue(method_json("fx-single", &[("markers", serde_json::json!({"kind": "single", "count": 1}))]));
+        let multi2 = one_method_catalogue(method_json("fx-multi2", &[("markers", serde_json::json!({"kind": "multi", "count": 2}))]));
+        let multi4 = one_method_catalogue(method_json("fx-multi4", &[("markers", serde_json::json!({"kind": "multi", "count": 4}))]));
+        let three = inventory_req(
+            3,
+            vec![plain_marker("M3"), plain_marker("M1"), plain_marker("M2")],
+            vec![],
+        );
+        let mode_only_chosen = |marker: &str| PlanBlock {
+            mode: PlanMode::Chosen,
+            marker: Some(marker.to_string()),
+            top: None,
+            offered: None,
+            error: None,
+            source: None,
+        };
+
+        // a no-list multi count-2 method on the 3-main-marker file: the
+        // step-3 planned set is the chosen marker plus the file's next main
+        // marker (no ranking yet), so it FITS — no count unmet, no plan
+        // reason.
+        let mut mreq = three.clone();
+        mreq.marker_plan = Some(mode_only_chosen("M1"));
+        let v = verdict_of(&multi2, &mreq, "fx-multi2");
+        assert_eq!(v.status, EligibilityStatus::CanRun, "{:?}", count_codes(&v));
+        assert!(
+            !count_codes(&v).contains(&ReasonCode::MarkerCountUnmet)
+                && !count_codes(&v).contains(&ReasonCode::MarkerNotInFile),
+            "{:?}",
+            count_codes(&v)
+        );
+
+        // a single method fits (the chosen marker alone is its count).
+        let v = verdict_of(&single, &mreq, "fx-single");
+        assert_eq!(v.status, EligibilityStatus::CanRun, "{:?}", count_codes(&v));
+        assert!(
+            !count_codes(&v).contains(&ReasonCode::MarkerCountUnmet),
+            "{:?}",
+            count_codes(&v)
+        );
+
+        // a multi count-4 method: the file has only 3 main markers, so the
+        // planned set stops at 3 and the normal count refusal names both
+        // counts (expected 4, found 3, file_markers 3) and the planned
+        // markers (the file's mains, chosen first).
+        let v = verdict_of(&multi4, &mreq, "fx-multi4");
+        assert_eq!(v.status, EligibilityStatus::CannotRun);
+        let r = count_reason(&v);
+        assert_eq!(r.params["expected"], serde_json::json!(4));
+        assert_eq!(r.params["found"], serde_json::json!(3));
+        assert_eq!(r.params["file_markers"], serde_json::json!(3));
+        assert_eq!(
+            r.params["markers"],
+            serde_json::json!(["M1 display name", "M2 display name", "M3 display name"])
+        );
+
+        // a chosen marker the file lacks still gets MARKER_NOT_IN_FILE (and
+        // never the count reason).
+        let mut missing = three.clone();
+        missing.marker_plan = Some(mode_only_chosen("NOPE"));
+        let v = verdict_of(&multi2, &missing, "fx-multi2");
+        assert_eq!(v.status, EligibilityStatus::CannotRun);
+        assert!(v.reasons.iter().any(|r| {
+            r.code == ReasonCode::MarkerNotInFile && r.params["marker"] == serde_json::json!("NOPE")
+        }));
+        assert!(
+            !count_codes(&v).contains(&ReasonCode::MarkerCountUnmet),
+            "{:?}",
+            count_codes(&v)
+        );
+    }
+
+    /// The same multi-2 method with a STEP-4 block keeps today's verdict
+    /// (the ranking's offered slice decides, never the file's mains): a
+    /// step-4 offered list without enough markers still counts the method.
+    #[test]
+    fn step4_chosen_keeps_the_ranking_slice_verdict() {
+        use crate::modules::execution_engine::marker_rank::{PlanBlock, PlanMode, PlanSource};
+        let multi2 = one_method_catalogue(method_json("fx-multi2", &[("markers", serde_json::json!({"kind": "multi", "count": 2}))]));
+        let three = inventory_req(
+            3,
+            vec![plain_marker("M3"), plain_marker("M1"), plain_marker("M2")],
+            vec![],
+        );
+        let mut mreq = three.clone();
+        mreq.marker_plan = Some(PlanBlock {
+            mode: PlanMode::Chosen,
+            marker: Some("M1".to_string()),
+            top: Some(vec!["M1".to_string()]),
+            offered: Some(vec!["M1".to_string()]),
+            error: None,
+            source: Some(PlanSource::Step4),
+        });
+        let v = verdict_of(&multi2, &mreq, "fx-multi2");
+        assert_eq!(v.status, EligibilityStatus::CannotRun, "{:?}", count_codes(&v));
+        let r = count_reason(&v);
+        assert_eq!(r.params["expected"], serde_json::json!(2));
+        assert_eq!(r.params["found"], serde_json::json!(1));
+        assert_eq!(r.params["file_markers"], serde_json::json!(3));
     }
 
     /// marker-choice-leave-out: `LeaveOut` refuses ONLY the methods the

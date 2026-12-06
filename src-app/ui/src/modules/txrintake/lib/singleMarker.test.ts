@@ -271,10 +271,12 @@ describe('singleMarkerFacts', () => {
   it('marker-choice-leave-out: a plan-induced count-unmet on a file that gives enough still counts; a genuine needs-more never does', () => {
     const inv = inventory([marker('M1'), marker('M2'), marker('M3')])
     const multi2 = factsOf(method('m', 'multi', 2))
-    // Step-3 chosen with no ranking facts yet: the plan's slice has one
-    // marker — count-unmet with the file giving MORE (file_markers 3 >=
-    // expected 2). Only the plan can do that for an in-question method, so
-    // it is the group's own reason and still counts.
+    // A plan slice shorter than the count on a file that gives enough — the
+    // step-3 mode-only chosen block with no ranking facts used to plan just
+    // the chosen marker (file_markers 3 >= expected 2) before the server's
+    // step-3 chosen fix; a step-4 ranking offering fewer than k still can.
+    // Only the plan can do that for an in-question method, so it is the
+    // group's own reason and still counts.
     expect(
       singleMarkerFacts(
         inv,
@@ -317,21 +319,21 @@ describe('singleMarkerFacts', () => {
 })
 
 describe('singleMarkerQuestion', () => {
-  it('spells the n = 1 sentence with k = 3: the one method uses fewer', () => {
+  it('spells the n = 1 sentence with k = 3: the one method takes fewer', () => {
     expect(singleMarkerQuestion({ visible: true, n: 1, k: 3, markers: [] })).toBe(
-      'Your file has 3 markers, but 1 of the methods that fit uses fewer. Which markers should it use?',
+      'Your file has 3 markers, but 1 method takes fewer. Which markers should it use?',
     )
   })
 
   it('spells the n > 1 sentence for n = 3 with k = 3', () => {
     expect(singleMarkerQuestion({ visible: true, n: 3, k: 3, markers: [] })).toBe(
-      'Your file has 3 markers, but 3 of the methods that fit use fewer. Which markers should they use?',
+      'Your file has 3 markers, but 3 methods take fewer. Which markers should they use?',
     )
   })
 
   it('spells the n = 2 sentence with k = 3', () => {
     expect(singleMarkerQuestion({ visible: true, n: 2, k: 3, markers: [] })).toBe(
-      'Your file has 3 markers, but 2 of the methods that fit use fewer. Which markers should they use?',
+      'Your file has 3 markers, but 2 methods take fewer. Which markers should they use?',
     )
   })
 })
