@@ -338,6 +338,12 @@ describe('txrresults module (TEST-UR-13)', () => {
           p !== 'src-app/server/tests/method_catalogue/catalogue_hygiene_test.rs' &&
           p !== 'src-app/server/src/modules/method_catalogue/calibration.rs' &&
           p !== 'src-app/server/src/modules/execution_engine/orchestrator.rs' &&
+          // bug-download-messages (its DRIFT-1): the env-download message
+          // fixes — the app log lines + percent clamp in method_env.rs and
+          // the reason sanitiser's plain-at-source test (err_sanitiser.rs;
+          // envimage.rs and orchestrator.rs are pinned above).
+          p !== 'src-app/server/src/modules/sandbox/method_env.rs' &&
+          p !== 'src-app/server/src/modules/err_sanitiser.rs' &&
           p !== 'src-app/server/src/modules/execution_engine/repository.rs' &&
           p !==
             'src-app/server/src/modules/execution_engine/migrations/202610260011_txr_timing_samples.sql' &&
@@ -348,6 +354,11 @@ describe('txrresults module (TEST-UR-13)', () => {
           // fix/wsl-methods-cannot-run (its DRIFT-1): sandbox/config.rs gains
           // `methods_cannot_run_here`, the runner check the method list uses.
           p !== 'src-app/server/src/modules/sandbox/config.rs' &&
+          // many-core-threads: the method process's thread caps and CPU pinning (sandbox env list, spawn, lease)
+          p !== 'src-app/server/src/modules/sandbox/cpu_pin.rs' &&
+          p !== 'src-app/server/src/modules/sandbox/sandbox.rs' &&
+          p !== 'src-app/server/src/modules/sandbox/service.rs' &&
+          p !== 'src-app/server/src/modules/sandbox/stack.rs' &&
           p !== 'src-app/server/tests/method_catalogue/api_test.rs' &&
           p !== 'src-app/server/src/modules/execution_engine/types.rs' &&
           p !== 'src-app/server/src/modules/execution_engine/routes.rs' &&
@@ -426,7 +437,20 @@ describe('txrresults module (TEST-UR-13)', () => {
           // permanent — the OpenAPI description (localsession/mod.rs) and the
           // renewal integration test (tests/auth/mod.rs) move with the item.
           p !== 'src-app/server/src/modules/localsession/mod.rs' &&
-          p !== 'src-app/server/tests/auth/mod.rs',
+          p !== 'src-app/server/tests/auth/mod.rs' &&
+          // bug-run-request-size (its DRIFT-1): the run create + marker-ranking
+          // request body limit — the app-owned `runs.max_body_bytes` config
+          // surface (config.rs), the boot threading of the resolved value
+          // (lib.rs / main.rs), the integration suite that proves the 413
+          // over a real socket (tests/execution_engine/body_limit_test.rs)
+          // and the promoted `http-body-util` edge (Cargo.toml): `BodyJson`
+          // downcasts the wire-level length-limit failure to
+          // `LengthLimitError`.
+          p !== 'src-app/server/Cargo.toml' &&
+          p !== 'src-app/server/src/config.rs' &&
+          p !== 'src-app/server/src/lib.rs' &&
+          p !== 'src-app/server/src/main.rs' &&
+          p !== 'src-app/server/tests/execution_engine/body_limit_test.rs',
       ),
     ).toEqual([])
   })

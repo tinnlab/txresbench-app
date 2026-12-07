@@ -109,6 +109,14 @@ pub const ENV_REPOSITORY_UNKNOWN_CODE: &str = "ENV_REPOSITORY_UNKNOWN";
 /// artifact was mounted.
 pub const ENV_STAGING_TIMEOUT_CODE: &str = "ENV_STAGING_TIMEOUT";
 
+/// The staging directory (under the content cache) could not be created — a
+/// LOCAL failure, deliberately NOT `ENV_STAGING_TIMEOUT` (bug-download-messages
+/// audit 6: a mkdir failure is not a timeout, so it must not read the
+/// "did not finish in time" sentence; the code is not in the pass-through
+/// list, so the mapper's fallback shows "The method's environment could not
+/// be prepared.").
+pub const ENV_STAGING_FAILED_CODE: &str = "ENV_STAGING_FAILED";
+
 /// The caller's declared [`EnvKind`] does not match the reference's registry
 /// namespace (base vs layer), or is [`EnvKind::Unknown`] — a base artifact can
 /// never be mounted as a layer and vice versa (INV-2).
@@ -946,6 +954,23 @@ impl MethodEnvManager {
         // it is fetched as one blob, with no tag and no manifest. Any other
         // ref is pulled as an artifact (a pinned manifest digest, or the tag
         // resolved to one).
+        //
+        // The app-log start line of the fetch (PLAN 3, bug-download-messages
+        // 3, audit 5): BEFORE the tag resolve — a resolve that fails still
+        // logged that the download started. One started line, one done line
+        // (one-decimal MB + seconds + the ref) and NO failure line here: the
+        // failure is logged ONCE by the orchestrator
+        // (`execution_engine::orchestrator::log_env_failure`), with the raw
+        // error, so this module carries the machinery error alone.
+        let fetch_started = Instant::now();
+        tracing::info!(
+            env_id = %env_id,
+            oci_ref = %r.oci_ref,
+            digest = %r.digest,
+            "method environment download started: {env_id} from {}@{}",
+            r.oci_ref,
+            r.digest,
+        );
         let fetch = if is_file_address(parts, r) {
             Fetch::Blob(format!("{}@sha256:{}", parts.registry_base, r.digest))
         } else {
@@ -988,10 +1013,14 @@ impl MethodEnvManager {
             )
         })?;
         let staging = cache_dir.join(format!(".pull-{}-{}", &r.digest[..8], uuid::Uuid::new_v4()));
+        // The staging mkdir is a LOCAL preparation failure, not a fetch
+        // timeout: its code is ENV_STAGING_FAILED (audit 6 — never the
+        // pass-through list, so the reason reads the engine's preparation
+        // sentence, never "did not finish in time").
         std::fs::create_dir_all(&staging).map_err(|e| {
             AppError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                ENV_STAGING_TIMEOUT_CODE,
+                ENV_STAGING_FAILED_CODE,
                 format!("mkdir staging {}: {e}", staging.display()),
             )
         })?;
@@ -1018,8 +1047,21 @@ impl MethodEnvManager {
             )?,
         };
         // INV-1: verify BEFORE the cache entry exists (a mismatch never
-        // becomes a mountable artifact — TEST-07).
+        // becomes a mountable artifact — TEST-07). The done line lands after
+        // the verify succeeded: a verification failure is a failed attempt
+        // (the orchestrator's failure line), never a "done".
         verify_payload_bytes(&payload, &r.digest)?;
+        let download_secs = fetch_started.elapsed().as_secs();
+        let download_bytes = std::fs::metadata(&payload).map(|m| m.len()).unwrap_or(0);
+        tracing::info!(
+            env_id = %env_id,
+            oci_ref = %r.oci_ref,
+            bytes = download_bytes,
+            "method environment download done: {env_id}, {:.1} MB in {} s from {}",
+            download_bytes as f64 / (1024.0 * 1024.0),
+            download_secs,
+            r.oci_ref,
+        );
         remaining(deadline_at, "stage the pulled artifact")?;
         stage_payload(&payload, &r.digest)?;
         remaining(deadline_at, "mount the pulled artifact")?;
@@ -3508,6 +3550,203 @@ fn main() {
             "no per-env repository path is ever named: {log}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// bug-download-messages 3 + audit 5/9: the app log carries ONE started
+    /// line (BEFORE the tag resolve — a resolve that fails still logged the
+    /// start) and ONE done line (one-decimal MB + seconds + the ref, after
+    /// the verify succeeded) around a stub oras pull; the module itself never
+    /// logs the failure line (the orchestrator's `log_env_failure` is the one
+    /// raw-error line). The capture uses `tracing::subscriber::with_default`
+    /// — a SCOPED subscriber, never `set_global_default`, so the test cannot
+    /// collide with another test's global subscriber (bug-download-messages
+    /// audit 9).
+    #[test]
+    fn ensure_app_logs_start_and_done_around_a_stub_pull() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_target(true)
+            .finish();
+        // A second scoped subscriber for the second scenario (the fmt
+        // subscriber is not Clone; both write to the same buffer).
+        let subscriber2 = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_target(true)
+            .finish();
+
+        // ── a successful stub pull: started + done lines ───────────────────
+        let (root, _guard) = data_root();
+        let payload_a = root.join("payload-a.squashfs");
+        let bytes_a = vec![7u8; 1024 * 1024];
+        std::fs::write(&payload_a, &bytes_a).unwrap();
+        let pin_a = hex_of(&bytes_a);
+        let payload_b = root.join("payload-b.squashfs");
+        let bytes_b = vec![9u8; 1024 * 1024];
+        std::fs::write(&payload_b, &bytes_b).unwrap();
+        let pin_b = hex_of(&bytes_b);
+        // The fast-path mount (`mnt/usr` present) — no squashfuse in a unit
+        // test; the log lines under test are around the pull itself.
+        pretend_mounted(&pin_a);
+        pretend_mounted(&pin_b);
+        let marker_a = root.join("pull-a-started");
+        let marker_b = root.join("pull-b-started");
+        stub_oras(&root, &oras_script(&payload_a, &pin_a, 0, &marker_a));
+
+        let m = MethodEnvManager::with_seams(loopback_seams());
+        // The warm-up visits the fetch callsites with a SEPARATE artifact
+        // (its own digest — the capture's artifact is never a cache hit); the
+        // rebuild then recomputes the process-global callsite interest
+        // against THIS scoped subscriber, so a PARALLEL sibling test's first
+        // visit (no scoped subscriber on its thread) cannot silently disable
+        // this scope's events. Both are scoped through `with_default` — never
+        // `set_global_default` (bug-download-messages audit 9).
+        let r_warm = layer_ref("fixture-warm", "1.0", &pin_a);
+        let r = layer_ref("fixture-layer", "1.0", &pin_b);
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = m
+                .ensure(&r_warm, EnvKind::Layer, Duration::from_secs(30))
+                .expect("the warm pull verifies and mounts");
+            tracing::callsite::rebuild_interest_cache();
+            stub_oras(&root, &oras_script(&payload_b, &pin_b, 0, &marker_b));
+            m.ensure(&r, EnvKind::Layer, Duration::from_secs(30))
+                .expect("the stub pull verifies and mounts");
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains(&format!(
+                "method environment download started: fixture-layer from \
+                 127.0.0.1:5000/tinnlab/txr-method-env-layers:fixture-layer-1.0@{pin_b}"
+            )),
+            "started line names env, ref and pin: {out}"
+        );
+        assert!(
+            out.contains("method environment download done: fixture-layer, 1.0 MB in"),
+            "done line carries env + one-decimal MB + seconds: {out}"
+        );
+        assert!(
+            out.contains("from 127.0.0.1:5000/tinnlab/txr-method-env-layers:fixture-layer-1.0"),
+            "done line names the ref: {out}"
+        );
+        assert!(
+            out.matches("method environment download started: fixture-layer from").count() == 1
+                && out.matches("method environment download done: fixture-layer, 1.0 MB").count()
+                    == 1,
+            "exactly one started and one done line for the captured artifact: {out}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        // The buffer keeps the success scenario; the failing scenario's
+        // assertions read only its own tail.
+        let len_before_fail = buf.0.lock().unwrap().len();
+
+        // ── a failing resolve: started (before the tag resolve), no done,
+        //    and NO failure line from this module ─────────────────────────────
+        let (root2, _guard2) = data_root();
+        stub_oras(
+            &root2,
+            &OrasSpec {
+                fail_all: true,
+                ..OrasSpec::default()
+            },
+        );
+        let m2 = MethodEnvManager::with_seams(loopback_seams());
+        // A TAG ref: the resolve is the failing call; the started line must
+        // still appear (it is logged before the resolve — audit 5's order).
+        let fail_pin = hex_of(b"whatever");
+        let r2 = layer_ref("fixture-fail", "1.0", &fail_pin);
+        tracing::subscriber::with_default(subscriber2, || {
+            // The callsite interest-cache warm-up + rebuild (see the success
+            // scenario): a parallel sibling's registration is never able to
+            // mask this scope's capture.
+            let _ = m2.ensure(&r2, EnvKind::Layer, Duration::from_secs(30));
+            tracing::callsite::rebuild_interest_cache();
+            let err = m2
+                .ensure(&r2, EnvKind::Layer, Duration::from_secs(30))
+                .expect_err("offline");
+            assert_eq!(
+                err.error_code(),
+                ENV_REPOSITORY_UNKNOWN_CODE,
+                "the resolve failure keeps the provider code"
+            );
+        });
+        let out2 = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let out2 = &out2[len_before_fail..];
+        assert!(
+            out2.contains("method environment download started: fixture-fail"),
+            "a failed resolve still logged the start: {out2}"
+        );
+        assert!(
+            !out2.contains("method environment download done:"),
+            "no done line for a failed fetch: {out2}"
+        );
+        assert!(
+            !out2.contains("download failed"),
+            "this module logs no failure line (the orchestrator's is the one): {out2}"
+        );
+        let _ = std::fs::remove_dir_all(&root2);
+
+        // ── a verify failure (the pull's bytes do not hash to the pin):
+        //    the done line never lands — it comes AFTER the verify succeeds
+        //    (audit 5) ───────────────────────────────────────────────────────
+        let (root3, _guard3) = data_root();
+        let wrong = root3.join("wrong.squashfs");
+        std::fs::write(&wrong, b"the wrong bytes").unwrap();
+        let pin3 = hex_of(b"the record's pin");
+        stub_oras(&root3, &oras_script(&wrong, &pin3, 0, &root3.join("marker")));
+        let subscriber3 = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_target(true)
+            .finish();
+        let m3 = MethodEnvManager::with_seams(loopback_seams());
+        let r3 = layer_ref("fixture-verify", "1.0", &pin3);
+        let len_before_verify = buf.0.lock().unwrap().len();
+        tracing::subscriber::with_default(subscriber3, || {
+            // The callsite interest-cache warm-up + rebuild (see the success
+            // scenario): a parallel sibling's registration is never able to
+            // mask this scope's capture.
+            let _ = m3.ensure(&r3, EnvKind::Layer, Duration::from_secs(30));
+            tracing::callsite::rebuild_interest_cache();
+            let err = m3
+                .ensure(&r3, EnvKind::Layer, Duration::from_secs(30))
+                .expect_err("bytes that do not hash to the pin are refused");
+            assert_eq!(err.error_code(), ENV_VERIFY_FAILED_CODE);
+        });
+        let out3 = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let out3 = &out3[len_before_verify..];
+        assert!(
+            out3.contains("method environment download started: fixture-verify"),
+            "the verify failure still logged the start: {out3}"
+        );
+        assert!(
+            !out3.contains("method environment download done:"),
+            "no done line for a verify failure: {out3}"
+        );
+        let _ = std::fs::remove_dir_all(&root3);
     }
 
     /// The tool environment: PATH and HOME always (with the old defaults), the

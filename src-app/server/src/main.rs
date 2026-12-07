@@ -123,6 +123,11 @@ async fn main() {
                 cli.demo,
                 cli.config_file.as_deref(),
             );
+            // The run create + marker-ranking body cap (`runs:` block, the
+            // SAME explicit path — a deployment that tunes
+            // `runs.max_body_bytes` gets its tuned value, not the discovery
+            // default).
+            let runs = txresbench::config::resolve_runs_config(cli.config_file.as_deref());
             // The local-API key every request must carry (not in demo mode: a public
             // web service with anonymous visitors by design). Env > config file >
             // generated; a generated key is printed once, like a notebook token.
@@ -138,7 +143,7 @@ async fn main() {
             if generated && !demo.enabled {
                 println!("{}", txresbench::modules::local_api_lock::key_banner(&local_key));
             }
-            txresbench::serve_blocking(config, demo, local_key).await
+            txresbench::serve_blocking(config, demo, runs, local_key).await
         }
         Some(Mode::CheckMethodList { .. }) => unreachable!("handled before the config load"),
     };

@@ -29,10 +29,15 @@
 //!
 //! ### Deliberate readings (recorded in DRIFT-1 ITEM-8)
 //!
-//! - The method row's download counter tracks the method's own LAYER (the
-//!   manifest `size_bytes`); the shared base image's download is an engine
-//!   log line, never a row counter (one row would double-count a byte stream
-//!   common to every method of the language family).
+//! - The method row's download counter tracks BOTH fetched artifacts, in
+//!   order: while the shared base is not ready the row shows the base's
+//!   bytes against the base's size (`bytes_total = base size`), then the
+//!   layer's bytes against the manifest `size_bytes` (bug-download-messages
+//!   2 — the old reading, a layer-only counter, left the row "waiting"
+//!   through a base download that is often the larger one). One line per env
+//!   id within a run: the first plan that polls an env id owns its progress
+//!   frames, a later plan of the same env shows the waiting message instead
+//!   (the shared counter is never read by two rows).
 //! - Env failures pass the provider's typed codes through verbatim when they
 //!   are in the typed env set; everything else is the engine's `ENV_UNREADY`;
 //!   executor errors keep their own typed codes (one reason vocabulary, the
@@ -88,6 +93,27 @@ use super::envmanifest;
 /// 500 ms status poll → `bytes_downloaded`/`progress_pct` → row update +
 /// `method` SSE frames).
 pub const ENV_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The env-progress frame word of the plan that owns an env's counter while
+/// the shared base downloads (PLAN 2, bug-download-messages 2).
+pub const ENV_PROGRESS_BASE_MESSAGE_PREFIX: &str = "downloading the shared base for ";
+
+/// The env-progress frame word of the plan that owns an env's counter while
+/// the method's layer downloads (PLAN 2).
+pub const ENV_PROGRESS_LAYER_MESSAGE_PREFIX: &str = "downloading ";
+
+/// The env-progress frame word of a plan whose env id another plan of the
+/// same run already polls (PLAN 4, bug-download-messages 4): no bytes, the
+/// waiting sentence, until the environment is ready.
+pub const ENV_PROGRESS_WAITING: &str =
+    "waiting: another model of this method is downloading the same environment";
+
+/// The env-progress frame word of a plan that must wait for another METHOD's
+/// download of the SHARED base (bug-download-messages 4 audit): the base id
+/// (`base-r`/`base-py`) is shared across methods of one language family, so
+/// a non-owner of the base is not "another model of this method" — it waits
+/// on the shared base.
+pub const ENV_PROGRESS_BASE_WAITING: &str = "waiting: the shared base is downloading";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The env-provider seam (PROV-SS-4, the `jobs::seams` idiom): the drive loop
@@ -207,25 +233,75 @@ pub fn base_env_id(entry: &envmanifest::ManifestEntry) -> String {
     format!("base-{}", entry.language.base_family())
 }
 
+/// The app-log line of an env-failure (bug-download-messages 1 + audit 5):
+/// logged ONCE here, from the orchestrator, with the method id, the env id,
+/// the source (oci ref) and the provider code — and the RAW machinery error
+/// once (in the `error` field; the message itself is a constant, so the raw
+/// text is never duplicated). The reason the user sees is the code's plain
+/// detail; this line is where the raw text survives. A USER STOP
+/// (`ENV_DOWNLOAD_CANCELLED`) is an info, not a warn: stopping is not a
+/// failure.
+pub(crate) fn log_env_failure(method_id: &str, env_id: &str, oci_ref: &str, e: &AppError) {
+    if e.error_code() == crate::modules::sandbox::method_env::ENV_DOWNLOAD_CANCELLED_CODE {
+        // A user stop is an info: stopping is not a failure.
+        tracing::info!(
+            method_id = %method_id,
+            env_id = %env_id,
+            oci_ref = %oci_ref,
+            code = %e.error_code(),
+            error = %e,
+            "execution engine: method environment download failed"
+        );
+    } else {
+        tracing::warn!(
+            method_id = %method_id,
+            env_id = %env_id,
+            oci_ref = %oci_ref,
+            code = %e.error_code(),
+            error = %e,
+            "execution engine: method environment download failed"
+        );
+    }
+}
+
+/// Which artifact an env-ensure failure came from (the orchestrator logs the
+/// failure with the env id + the source ref — the provider's error carries
+/// neither).
+struct EnvEnsureFailure {
+    env: EnvRef,
+    error: AppError,
+}
+
 /// The typed env-failure reason (INV-2: a download that cannot complete is a
 /// method failure with the typed reason — never a silent retry). The
 /// provider's own codes pass through verbatim (the reason vocabulary is one
 /// list after the reconcile growth — a consumer renderer switches on the
 /// code), the VM and WSL runner codes among them
 /// ([`crate::modules::sandbox::config::RUNNER_CODES`]); everything else is the engine's `ENV_UNREADY` with the message.
+///
+/// The DETAIL of a download-failure code is the code's own plain sentence
+/// (bug-download-messages 1, FOLLOW-UPS 92/67): the raw machinery text (a
+/// failed oras call's stderr, a tool path, a timeout's "last output") never
+/// reaches the reason — it goes to the app log at warn where the reason is
+/// built. Non-download pass-through codes (the layer/mount/runner family,
+/// `ENV_TOOL_MISSING`) keep today's detail: they are not download errors.
 pub fn env_failure_reason(err: &AppError) -> TxrRunReason {
     const PASSTHROUGH: &[&str] = &[
+        "ENV_LAYER_MANIFEST_INVALID",
+        "ENV_LAYER_ENTRY_INVALID",
+        "METHOD_ENTRYPOINT_MISSING",
+        "SANDBOX_UNAVAILABLE",
+        "ENV_TOOL_MISSING",
+    ];
+    // The download-failure codes with a plain detail (PLAN 1's table).
+    const PLAIN_CODES: &[&str] = &[
         "ENV_VERIFY_FAILED",
         "ENV_STAGING_TIMEOUT",
         "ENV_REF_HOST_UNALLOWED",
         "ENV_REPOSITORY_UNKNOWN",
         "ENV_KIND_INVALID",
         "ENV_DOWNLOAD_CANCELLED",
-        "ENV_LAYER_MANIFEST_INVALID",
-        "ENV_LAYER_ENTRY_INVALID",
-        "METHOD_ENTRYPOINT_MISSING",
-        "SANDBOX_UNAVAILABLE",
-        "ENV_TOOL_MISSING",
+        "ENV_IMAGE_TOOL_MISSING",
     ];
     let code = err.error_code();
     if PASSTHROUGH.contains(&code) || crate::modules::sandbox::config::RUNNER_CODES.contains(&code) {
@@ -233,9 +309,111 @@ pub fn env_failure_reason(err: &AppError) -> TxrRunReason {
             code: code.to_string(),
             detail: err.to_string(),
         }
+    } else if PLAIN_CODES.contains(&code) {
+        TxrRunReason {
+            code: code.to_string(),
+            detail: plain_env_detail(code, &err.to_string()),
+        }
     } else {
-        TxrRunReason::from_engine(EngineReasonCode::EnvUnready, err.to_string())
+        TxrRunReason::from_engine(
+            EngineReasonCode::EnvUnready,
+            plain_env_detail(EngineReasonCode::EnvUnready.as_str(), &err.to_string()),
+        )
     }
+}
+
+/// The plain detail of one env-download failure code (PLAN 1's table —
+/// bug-download-messages 1). `raw` is the machinery error text, used ONLY to
+/// classify `ENV_REPOSITORY_UNKNOWN` (the registry-unreachable story vs the
+/// not-found story vs the catch-all); the classification happens here, in
+/// the server, and the raw text itself goes to the app log.
+pub(crate) fn plain_env_detail(code: &str, raw: &str) -> String {
+    // The words oras's transports print when the registry cannot be reached
+    // (a DNS miss, a refused connection, a TCP error, a Go i/o timeout, a
+    // TLS handshake failure, an unreachable network). The audit list
+    // (bug-download-messages 4) adds the Go/curl timeouts and DNS/route/
+    // reset failures.
+    const REGISTRY_UNREACHABLE: [&str; 12] = [
+        "no such host",
+        "connection refused",
+        "dial tcp",
+        "i/o timeout",
+        "network is unreachable",
+        "context deadline exceeded",
+        "client.timeout exceeded",
+        "connection reset",
+        "no route to host",
+        "server misbehaving",
+        "temporary failure in name resolution",
+        "tls",
+    ];
+    // The registry answered, but not with the artifact.
+    const NOT_FOUND_PHRASES: [&str; 3] = ["not found", "manifest unknown", "name unknown"];
+    let plain = match code {
+        "ENV_REPOSITORY_UNKNOWN" => {
+            let lower = raw.to_ascii_lowercase();
+            // "tls" is a WORD, never a substring of a digest or a longer
+            // token; "404" is a standalone token (non-hex, non-digit
+            // neighbours) or part of "404 not found" — a sha256 running
+            // through "...404..." is no not-found signal.
+            let unreachable = REGISTRY_UNREACHABLE.iter().any(|w| {
+                if *w == "tls" {
+                    contains_ascii_word(&lower, w)
+                } else {
+                    lower.contains(w)
+                }
+            });
+            if unreachable {
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again."
+            } else if NOT_FOUND_PHRASES.iter().any(|w| lower.contains(w))
+                || contains_standalone_404(&lower)
+            {
+                "The method could not be downloaded: it was not found in the registry."
+            } else {
+                "The method could not be downloaded."
+            }
+        }
+        "ENV_STAGING_TIMEOUT" => {
+            "The method could not be downloaded: the download did not finish in time. Check the \
+             internet connection and run again."
+        }
+        "ENV_VERIFY_FAILED" => "The downloaded method did not match its record, so it was not used.",
+        "ENV_DOWNLOAD_CANCELLED" => "The method download was stopped.",
+        "ENV_REF_HOST_UNALLOWED" => {
+            "The method could not be downloaded: its address is not one the app downloads from."
+        }
+        "ENV_KIND_INVALID" => "The method's environment is not in a form the app can use.",
+        "ENV_IMAGE_TOOL_MISSING" => {
+            "The method could not be downloaded: the app's download tool is missing. Reinstall the app."
+        }
+        "ENV_UNREADY" => "The method's environment could not be prepared.",
+        _ => raw,
+    };
+    plain.to_string()
+}
+
+/// Whether `word` appears in `lower` as a standalone ASCII word (a non-
+/// alphanumeric neighbour on both sides): "tls" must read as a word, never
+/// as part of a digest or another token (bug-download-messages 4).
+fn contains_ascii_word(lower: &str, word: &str) -> bool {
+    lower.match_indices(word).any(|(i, _)| {
+        let before = lower[..i].chars().next_back();
+        let after = lower[i + word.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether "404" appears as a standalone token: a neighbour that is a hex
+/// digit (a sha256 or URL hex run flows through "404" unchanged) rules it
+/// out; a space/slash/colon neighbour counts ("404 Not Found", "…/404").
+fn contains_standalone_404(lower: &str) -> bool {
+    lower.match_indices("404").any(|(i, _)| {
+        let before = lower[..i].chars().next_back();
+        let after = lower[i + 3..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_hexdigit())
+            && !after.is_some_and(|c| c.is_ascii_hexdigit())
+    })
 }
 
 /// The typed failure reason of an executor error: the error's own code
@@ -1556,38 +1734,74 @@ impl StackMethodExecutor {
         // predict params' `outcomes`; a predict-only reuse carries the empty
         // list (the schema allows it — the predict call has no training data).
         let reuse_train = ctx.train.clone();
+        // A cohort whose own train call cannot fit ANY outcome — the two
+        // "cannot fit a conversion" causes, `BUNDLE_NO_LEARNABLE_OUTCOME`
+        // (fewer than [`bundle::MIN_TRAINING_PATIENTS`] eligible patients for
+        // every outcome) and `BUNDLE_NO_TRAINING_PATIENT` (not one eligible
+        // row at all: the outcome columns are present but EMPTY, every event
+        // is on or before the decision day, or no patient meets `min_draws`)
+        // — is NOT a refusal in a reuse run anymore: it IS condition (a) of
+        // the "cannot fit a conversion" fallback, and the run keeps the
+        // model's SAVED conversion, exactly like a predict-only reuse.
+        // Marked here so the cohort stage below is skipped entirely — no
+        // cohort call, no rebuild — and the call's outcomes list stays the
+        // predict-only empty one. A NATIVE-probability model is exempt: its
+        // shown column is its own (there is no conversion to fit), so such a
+        // cohort SUCCEEDS as a native-probability run — the fallback below is
+        // only consulted for a non-native shown column, and the model keeps
+        // its learned outcomes list.
+        let mut cohort_cannot_fit = false;
         let reuse_outcomes: Vec<String> = match &reuse_train {
             Some(t) => {
                 match bundle::train_bundle_with_markers(t, settings, ctx.min_draws, &selection) {
                     Ok(b) => b.outcomes,
+                    Err(bundle::BundleError::NoLearnableOutcome { .. })
+                    | Err(bundle::BundleError::NoTrainingPatient { .. }) => {
+                        cohort_cannot_fit = true;
+                        Vec::new()
+                    }
                     Err(e) => return Ok(failed_outcome(bundle_failure(&e))),
                 }
             }
             None => Vec::new(),
         };
-        let params = params_value(settings, &reuse_outcomes, &selection.mains());
 
         // The data-carrying reuse's cohort side — the run's own patients as
         // a train call's FIRST bundles with no predict file
         // ([`method_bundles`]) — and its cross-check, built HERE, BEFORE any
         // container call. The order chosen (brief 4): the whole cohort stage
-        // is bundle-stage, so a data-carrying reuse that cannot cross-check
-        // its conversion is refused with ZERO calls — the predict-surface
-        // call below is skipped too (a refusal ends the method either way,
-        // and a bundle refusal never reaches the sandbox: the train path's
-        // rule). The cost of moving the check first is only that the main
-        // call may not have run when the cohort refuses; nothing it would
-        // have produced is shown either way.
+        // is bundle-stage, so a data-carrying reuse whose cohort cannot
+        // cross-check is decided with ZERO extra calls — the predict-surface
+        // call below still runs (the fallback shows it, never a cohort
+        // call's rows), and a genuine bundle refusal ends the method before
+        // anything reaches the sandbox (the train path's rule).
         //
-        // Two refusals share this point: the cohort's own bundle refusal
-        // ([`method_bundles`], e.g. a test patient with no covariate row)
-        // and the too-small-cohort one ([`cohort_folds`], the train path's
-        // rule: some fold's training part has fewer than
-        // [`bundle::MIN_TRAINING_PATIENTS`] known labels or fewer than 2 of
-        // either class). A native-probability model is never refused by this
-        // (its shown column is its own — there is no conversion to
-        // cross-check), and a predict-only reuse has no cohort at all (the
-        // saved-conversion path below).
+        // THIS stage is the ONE decision point for the conversion: its result
+        // is `Some` (bundles + folds — the conversion is re-fitted on the
+        // run's own outcomes, `recalibrated`) or `None` (no cohort
+        // conversion — exactly the predict-only arm: the saved model's own
+        // conversion, `converted`, or no chances). `None` is the state of a
+        // predict-only reuse (no cohort at all) and of a native-probability
+        // model (its shown column is its own — there is no conversion to
+        // cross-check), and ALSO the state the cohort's "cannot fit a
+        // conversion" causes below map to; every other bundling error still
+        // fails the method.
+        //
+        // The cohort causes that DO fall back: the cohort's own train
+        // bundle "cannot fit" refusals — condition (a):
+        // [`BundleError::NoLearnableOutcome`] /
+        // [`BundleError::NoTrainingPatient`], handled at BOTH bundle
+        // constructions (the first-stage mark above saves the rebuild when
+        // the same selection is used, and the two
+        // [`method_bundles`]/[`method_bundles_with_selection`] calls here
+        // re-derive the marker set from the train file, so the same cause can
+        // surface even when the first stage succeeded) — and the
+        // too-small-cohort one `BUNDLE_CROSSCHECK_TOO_SMALL` (condition (b),
+        // matched on the variant here: some fold's training part has fewer
+        // than [`bundle::MIN_TRAINING_PATIENTS`] known labels or fewer than 2
+        // of either class — the all-censored and one-class files land here,
+        // as does a cohort with no known label at all). A different bundle
+        // refusal (e.g. a test patient with no covariate row) still fails.
         let cohort_crosscheck: Option<(MethodBundles, Vec<usize>)> = match (
             &reuse_train,
             super::predictions::own_probability(
@@ -1596,7 +1810,8 @@ impl StackMethodExecutor {
                 outcome_spec.horizon,
             ),
         ) {
-            (Some(train), false) => {
+            (Some(_), false) if cohort_cannot_fit => None,
+            (Some(train), false) => 'cohort_bundles: {
                 // The cohort's marker set, train bundle and test bundle over
                 // the cohort itself are exactly a train call's first bundles
                 // with no predict file ([`method_bundles`]) — and exactly the
@@ -1605,6 +1820,12 @@ impl StackMethodExecutor {
                 // HAS recorded features and has no fixed list; otherwise this
                 // is [`method_bundles`] exactly as before (the count rule over
                 // the run's training side), never the predict side's selection.
+                // Both variants can still refuse with the "cannot fit" causes
+                // condition (a) names — the marker set is re-derived from the
+                // TRAIN file here (or the test bundle rebuilt over the
+                // cohort), so such a cohort yields `None` for the WHOLE
+                // cross-check (the fallback: no cohort call, no refit);
+                // every other bundle error still fails the method.
                 let bundles = if recorded_selection {
                     match method_bundles_with_selection(
                         train,
@@ -1614,22 +1835,47 @@ impl StackMethodExecutor {
                         &selection,
                     ) {
                         Ok(b) => b,
+                        Err(e) if is_cohort_cannot_fit(&e) => break 'cohort_bundles None,
                         Err(e) => return Ok(failed_outcome(bundle_failure(&e))),
                     }
                 } else {
                     match method_bundles(train, None, facts, settings, ctx.min_draws) {
                         Ok(b) => b,
+                        Err(e) if is_cohort_cannot_fit(&e) => break 'cohort_bundles None,
                         Err(e) => return Ok(failed_outcome(bundle_failure(&e))),
                     }
                 };
                 let needs = needs_list(facts, &bundles.train.outcomes, settings);
                 match cohort_folds(&bundles.train, &needs, &outcome_spec, settings) {
                     Ok(folds) => Some((bundles, folds)),
+                    Err(bundle::BundleError::CrossCheckTooSmall { .. }) => None,
                     Err(e) => return Ok(failed_outcome(bundle_failure(&e))),
                 }
             }
             _ => None,
         };
+
+        // The fallback state is the predict-only arm's, including the call's
+        // outcomes list: a reuse whose cohort cannot fit a conversion
+        // predicts like a reuse without one. A native-probability model is
+        // NOT in this arm — its shown column is its own (there is no
+        // conversion to fit), so it keeps its learned outcomes list and
+        // SUCCEEDS as a native-probability run even when the cohort cannot
+        // fit anything; the condition below singles out only the non-native
+        // shown column.
+        let reuse_outcomes: Vec<String> = if reuse_train.is_some()
+            && !super::predictions::own_probability(
+                &facts.own_outputs,
+                outcome_spec.outcome,
+                outcome_spec.horizon,
+            )
+            && cohort_crosscheck.is_none()
+        {
+            Vec::new()
+        } else {
+            reuse_outcomes
+        };
+        let params = params_value(settings, &reuse_outcomes, &selection.mains());
 
         let bundle_dir = ctx.run_dir.join("bundles").join(&method_id);
         let outputs_dir = ctx.run_dir.join("output").join(&method_id);
@@ -1702,169 +1948,202 @@ impl StackMethodExecutor {
 
         // The order (the package's `predict()` plus the app's cohort refit):
         // 1. a native probability column is served as it is;
-        // 2. a reuse run that carries its own patients' outcomes refits the
-        //    conversion on that cohort (`recalibrated`) — the refit wins over
-        //    the saved model's map;
-        // 3. a predict-only reuse applies the conversion the saved model
-        //    carries from its training run for this run's (outcome, horizon)
-        //    (`converted`, the package's `probability_source`); without a
-        //    matching map the column has no chances and each note says why.
-        let (prob_source, rows, applied) = if score.native_column.is_some() {
-            (TxrProbSource::Native, score.rows, None)
-        } else if reuse_train.is_some() {
-            // A data-carrying reuse run: the conversion is re-fitted from the
-            // model's scores over the run's own cohort (the honest
-            // training-side band). The cohort's marker set, train bundle and
-            // test bundle over the cohort itself are exactly a train call's
-            // first bundles with no predict file ([`method_bundles`]) — they
-            // were built BEFORE the first call, by the cohort cross-check
-            // above (the check that gates this branch: a non-native shown
-            // column is exactly what it checked).
-            let crosscheck = cohort_crosscheck
-                .as_ref()
-                .expect("the data-carrying conversion branch always built the cohort cross-check");
-            let MethodBundles {
-                train: train_bundle,
-                test: cohort_test,
-                ..
-            } = &crosscheck.0;
-            let folds = &crosscheck.1;
-            let cohort_score = self
-                .predict_call(
-                    ctx,
-                    facts,
-                    settings,
-                    timeout_secs,
-                    &method_id,
-                    spec,
-                    &outcome_spec,
-                    &train_bundle.outcomes,
-                    &train_bundle.params,
-                    (!facts.saves_model).then_some(train_bundle),
-                    cohort_test,
-                    Some((&asset.tree_sha256, Path::new(&asset.host_dir))),
-                    None,
-                    &bundle_dir,
-                    &outputs_dir,
-                    &mut duration_ms,
-                )
-                .await?;
-            let Some(cohort_score) = cohort_score else {
-                return Ok(aborted_outcome());
-            };
-            let map = score_map_for(&[cohort_score.table], spec, &outcome_spec.outcome);
-            // The conversion is fitted on the cohort, but APPLIED to the
-            // predict-surface rows (`score` above — the patients the board
-            // scored); the cohort table was only the map's training side.
-            let predict_rows = score.rows;
-            // The cohort patient's row is its OWN cohort-predict value (the
-            // model's score over the cohort — the number the conversion band
-            // was fitted on), stitched over the predict-surface row so the
-            // shown chance is conversion_k applied to the score the band
-            // actually saw; a patient the cohort never saw keeps the
-            // predict-surface row and the full conversion.
-            let checked_by_patient: std::collections::BTreeMap<
-                String,
-                super::predictions::PredictionRow,
-            > = cohort_score
-                .rows
-                .iter()
-                .map(|row| (row.patient_id.clone(), row.clone()))
-                .collect();
-            let fold_of: std::collections::BTreeMap<String, usize> = train_bundle
-                .patient_ids
-                .iter()
-                .zip(folds)
-                .map(|(id, k)| (id.clone(), *k))
-                .collect();
-            let outcomes_csv = bundle::parse_csv(
-                &train_bundle
-                    .files
+        // 2. a reuse run whose cohort's outcomes CAN fit a conversion refits
+        //    the conversion on that cohort (`recalibrated`) — the refit wins
+        //    over the saved model's map;
+        // 3. a predict-only reuse — and the FALLBACK, a reuse run whose
+        //    cohort cannot fit a conversion (the three conditions mapped to
+        //    "no cohort conversion" here) — applies the conversion the saved
+        //    model carries from its training run for this run's (outcome,
+        //    horizon) (`converted`, the package's `probability_source`);
+        //    without a matching map the column has no chances and each note
+        //    says why.
+        let (prob_source, rows, applied) = 'conversion: {
+            if score.native_column.is_some() {
+                break 'conversion (TxrProbSource::Native, score.rows, None);
+            }
+            if let Some(crosscheck) = cohort_crosscheck.as_ref() {
+                // A data-carrying reuse run whose cohort fits a conversion:
+                // re-fitted from the model's scores over the run's own cohort
+                // (the honest training-side band). The cohort's marker set,
+                // train bundle and test bundle over the cohort itself are
+                // exactly a train call's first bundles with no predict file
+                // ([`method_bundles`]) — they were built BEFORE the first
+                // call, by the cohort cross-check above (the ONE decision
+                // point that gates this branch: a non-native shown column is
+                // exactly what it checked).
+                let MethodBundles {
+                    train: train_bundle,
+                    test: cohort_test,
+                    ..
+                } = &crosscheck.0;
+                let folds = &crosscheck.1;
+                let cohort_score = self
+                    .predict_call(
+                        ctx,
+                        facts,
+                        settings,
+                        timeout_secs,
+                        &method_id,
+                        spec,
+                        &outcome_spec,
+                        &train_bundle.outcomes,
+                        &train_bundle.params,
+                        (!facts.saves_model).then_some(train_bundle),
+                        cohort_test,
+                        Some((&asset.tree_sha256, Path::new(&asset.host_dir))),
+                        None,
+                        &bundle_dir,
+                        &outputs_dir,
+                        &mut duration_ms,
+                    )
+                    .await?;
+                let Some(cohort_score) = cohort_score else {
+                    return Ok(aborted_outcome());
+                };
+                let map = score_map_for(&[cohort_score.table], spec, &outcome_spec.outcome);
+                // The conversion is fitted on the cohort, but APPLIED to the
+                // predict-surface rows (`score` above — the patients the board
+                // scored); the cohort table was only the map's training side.
+                let predict_rows = score.rows;
+                // The cohort patient's row is its OWN cohort-predict value (the
+                // model's score over the cohort — the number the conversion band
+                // was fitted on), stitched over the predict-surface row so the
+                // shown chance is conversion_k applied to the score the band
+                // actually saw; a patient the cohort never saw keeps the
+                // predict-surface row and the full conversion.
+                let checked_by_patient: std::collections::BTreeMap<
+                    String,
+                    super::predictions::PredictionRow,
+                > = cohort_score
+                    .rows
                     .iter()
-                    .find(|f| f.name == "outcomes.csv")
-                    .map(|f| f.csv.clone())
-                    .unwrap_or_default(),
-            )
-            .unwrap_or_else(|_| bundle::CsvTable::empty());
-            match super::predictions::fit_recalibration(
-                spec,
-                &outcomes_csv,
-                &map,
-                outcome_spec.outcome,
-                outcome_spec.horizon,
-            ) {
-                Ok(c) => {
-                    // The shown column's PER-FOLD conversions (brief 3's
-                    // fixed-rule cross-fit, no extra method runs): fold k's
-                    // conversion is fitted on the OTHER folds' cohort scores
-                    // and outcomes ONLY — a cohort patient's shown chance
-                    // never used its own score, and a change to fold k's
-                    // follow-up times never moves its weights (F4). The FULL
-                    // conversion above stays the run's record
-                    // (conversions.json) exactly as today.
-                    let mut fold_conversions: Vec<super::predictions::Conversion> = Vec::new();
-                    for k in 0..super::predictions::CROSS_FIT_FOLDS {
-                        let other_ids: std::collections::BTreeSet<String> = fold_of
-                            .iter()
-                            .filter(|(_, kk)| **kk != k)
-                            .map(|(id, _)| id.clone())
-                            .collect();
-                        let fold_outcomes =
-                            super::predictions::outcomes_for_patients(&outcomes_csv, &other_ids);
-                        let other_folds: std::collections::BTreeMap<String, Option<f64>> = map
-                            .iter()
-                            .filter(|(id, _)| fold_of.get(id.as_str()).copied() != Some(k))
-                            .map(|(id, risk)| (id.clone(), *risk))
-                            .collect();
-                        match super::predictions::fit_recalibration(
-                            spec,
-                            &fold_outcomes,
-                            &other_folds,
-                            outcome_spec.outcome,
-                            outcome_spec.horizon,
-                        ) {
-                            Ok(cc) => fold_conversions.push(cc),
-                            Err(e) => {
-                                let reason = TxrRunReason::from_engine(e.engine_code(), e.detail());
-                                return Ok(failed_outcome(reason));
-                            }
-                        }
-                    }
-                    let stitched =
-                        super::predictions::stitch_rows(&predict_rows, &checked_by_patient);
-                    (
-                        TxrProbSource::Recalibrated,
-                        super::predictions::crosschecked_rows(
-                            &stitched,
-                            &fold_of,
-                            &fold_conversions,
-                            &c,
-                        ),
-                        Some((
-                            super::predictions::conversion_key(
+                    .map(|row| (row.patient_id.clone(), row.clone()))
+                    .collect();
+                let fold_of: std::collections::BTreeMap<String, usize> = train_bundle
+                    .patient_ids
+                    .iter()
+                    .zip(folds)
+                    .map(|(id, k)| (id.clone(), *k))
+                    .collect();
+                let outcomes_csv = bundle::parse_csv(
+                    &train_bundle
+                        .files
+                        .iter()
+                        .find(|f| f.name == "outcomes.csv")
+                        .map(|f| f.csv.clone())
+                        .unwrap_or_default(),
+                )
+                .unwrap_or_else(|_| bundle::CsvTable::empty());
+                match super::predictions::fit_recalibration(
+                    spec,
+                    &outcomes_csv,
+                    &map,
+                    outcome_spec.outcome,
+                    outcome_spec.horizon,
+                ) {
+                    Ok(c) => {
+                        // The shown column's PER-FOLD conversions (brief 3's
+                        // fixed-rule cross-fit, no extra method runs): fold k's
+                        // conversion is fitted on the OTHER folds' cohort scores
+                        // and outcomes ONLY — a cohort patient's shown chance
+                        // never used its own score, and a change to fold k's
+                        // follow-up times never moves its weights (F4). The FULL
+                        // conversion above stays the run's record
+                        // (conversions.json) exactly as today.
+                        let mut fold_conversions: Vec<super::predictions::Conversion> = Vec::new();
+                        for k in 0..super::predictions::CROSS_FIT_FOLDS {
+                            let other_ids: std::collections::BTreeSet<String> = fold_of
+                                .iter()
+                                .filter(|(_, kk)| **kk != k)
+                                .map(|(id, _)| id.clone())
+                                .collect();
+                            let fold_outcomes =
+                                super::predictions::outcomes_for_patients(&outcomes_csv, &other_ids);
+                            let other_folds: std::collections::BTreeMap<String, Option<f64>> = map
+                                .iter()
+                                .filter(|(id, _)| fold_of.get(id.as_str()).copied() != Some(k))
+                                .map(|(id, risk)| (id.clone(), *risk))
+                                .collect();
+                            match super::predictions::fit_recalibration(
+                                spec,
+                                &fold_outcomes,
+                                &other_folds,
                                 outcome_spec.outcome,
                                 outcome_spec.horizon,
+                            ) {
+                                Ok(cc) => fold_conversions.push(cc),
+                                Err(super::predictions::CalibrationError::NoUsableTrainingData { .. }) => {
+                                    // Condition (c) on ONE fold's conversion too:
+                                    // the run falls back to the saved conversion,
+                                    // and the rows stay the predict surface's own
+                                    // (never the cohort call's stitched ones).
+                                    let saved = super::predictions::saved_conversion_rows(
+                                        &asset.conversions,
+                                        outcome_spec.outcome,
+                                        outcome_spec.horizon,
+                                        predict_rows,
+                                    );
+                                    break 'conversion (saved.prob_source, saved.rows, saved.applied);
+                                }
+                                Err(e) => {
+                                    let reason = TxrRunReason::from_engine(e.engine_code(), e.detail());
+                                    return Ok(failed_outcome(reason));
+                                }
+                            }
+                        }
+                        let stitched =
+                            super::predictions::stitch_rows(&predict_rows, &checked_by_patient);
+                        break 'conversion (
+                            TxrProbSource::Recalibrated,
+                            super::predictions::crosschecked_rows(
+                                &stitched,
+                                &fold_of,
+                                &fold_conversions,
+                                &c,
                             ),
-                            c,
-                        )),
-                    )
-                }
-                Err(e) => {
-                    let reason = TxrRunReason::from_engine(e.engine_code(), e.detail());
-                    return Ok(failed_outcome(reason));
+                            Some((
+                                super::predictions::conversion_key(
+                                    outcome_spec.outcome,
+                                    outcome_spec.horizon,
+                                ),
+                                c,
+                            )),
+                        );
+                    }
+                    Err(super::predictions::CalibrationError::NoUsableTrainingData { .. }) => {
+                        // Condition (c): the cohort's own conversion cannot be
+                        // fitted (the full fit has no usable (score, label)
+                        // pair). The cohort call HAS run, but the shown rows are
+                        // NEVER replaced by its rows (no stitch): the predict
+                        // surface's own rows get the model's SAVED conversion,
+                        // exactly the predict-only arm.
+                        let saved = super::predictions::saved_conversion_rows(
+                            &asset.conversions,
+                            outcome_spec.outcome,
+                            outcome_spec.horizon,
+                            predict_rows,
+                        );
+                        break 'conversion (saved.prob_source, saved.rows, saved.applied);
+                    }
+                    Err(e) => {
+                        let reason = TxrRunReason::from_engine(e.engine_code(), e.detail());
+                        return Ok(failed_outcome(reason));
+                    }
                 }
             }
-        } else {
-            // A predict-only reuse: the saved model's own conversion (never
-            // an invented number — the training fit the package keeps with
-            // the model), or no chances with the reason on each row.
+            // A predict-only reuse — and the fallback arm (the cohort's
+            // outcomes cannot fit a conversion): the saved model's own
+            // conversion (never an invented number — the training fit the
+            // package keeps with the model), or no chances with the reason
+            // on each row.
             let saved = super::predictions::saved_conversion_rows(
                 &asset.conversions,
                 outcome_spec.outcome,
                 outcome_spec.horizon,
                 score.rows,
             );
-            (saved.prob_source, saved.rows, saved.applied)
+            break 'conversion (saved.prob_source, saved.rows, saved.applied);
         };
         let coverage = super::predictions::coverage(&rows);
 
@@ -2324,6 +2603,23 @@ fn crosscheck_too_small() -> bundle::BundleError {
     }
 }
 
+/// Whether a bundle refusal is one of the two "cannot fit" causes condition
+/// (a) names — [`BundleError::NoLearnableOutcome`] (no outcome reaches
+/// [`bundle::MIN_TRAINING_PATIENTS`] eligible patients) and
+/// [`BundleError::NoTrainingPatient`] (no eligible row at all: the outcome
+/// columns are present but empty, every event is on or before the decision
+/// day, or no patient meets `min_draws`) — which a reuse run's cohort maps
+/// to the saved-conversion FALLBACK (`None` for the whole cohort
+/// cross-check), never to a method failure. Every other `BundleError` still
+/// fails the method.
+fn is_cohort_cannot_fit(e: &bundle::BundleError) -> bool {
+    matches!(
+        e,
+        bundle::BundleError::NoLearnableOutcome { .. }
+            | bundle::BundleError::NoTrainingPatient { .. }
+    )
+}
+
 /// Every bundle a train-mode call builds, built without running anything —
 /// [`method_bundles`], then (when the conversion band needs scores) the
 /// cross-fit folds' bundles for a fitted method or the cohort test bundle
@@ -2740,6 +3036,15 @@ struct MethodControl {
     skip: Arc<watch::Sender<bool>>,
 }
 
+/// One artifact's env-progress claim (bug-download-messages 4, audit round):
+/// the owning method id + the set of plans that polled the artifact and are
+/// therefore still "watching" it (the owner is one of them). The claim is
+/// dropped only when the last watcher's env phase ends.
+struct EnvProgressClaim {
+    owner: String,
+    watchers: std::collections::HashSet<String>,
+}
+
 impl MethodControl {
     fn new() -> Self {
         Self {
@@ -2777,6 +3082,20 @@ pub struct RunDrive {
     job_ids: Mutex<std::collections::HashMap<String, Uuid>>,
     /// The global-cap bump guard (DEC-6).
     cap_guard: Mutex<Option<GlobalCapGuard>>,
+    /// The one-line-per-env ownership (bug-download-messages 4, audit
+    /// round): keyed on (env_id, digest) — the artifact, not the env id alone
+    /// — because the SHARED BASE id (`base-r`/`base-py`) is shared by
+    /// DIFFERENT methods, and two saved models of one method at two layer
+    /// versions are different downloads. The owning method's plan holds the
+    /// artifact's progress frames; every other plan that polled the artifact
+    /// shows the waiting sentence and reads no bytes (the shared counter is
+    /// never read by two rows). The claim is the SET of plans that polled:
+    /// ownership is released only when the last poller of the artifact leaves
+    /// its env phase, so a departing owner can never hand the counter to a
+    /// plan that has been waiting (deterministic — no race on who owns).
+    env_progress_owner: Mutex<
+        std::collections::HashMap<(String, String), EnvProgressClaim>,
+    >,
     /// The run's ONE marker plan (single-marker-choice round 1a): computed at
     /// run start for learn runs, passed to every method's context (the
     /// no-list methods' marker sets + the records).
@@ -2880,6 +3199,62 @@ impl RunDrive {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(method_id.to_string(), job_id);
+    }
+
+    /// Claim the one-line-per-env ownership of `(env_id, digest)` for
+    /// `method_id` (bug-download-messages 4, audit round): the FIRST plan of
+    /// this run that polls the artifact in its env phase owns its progress;
+    /// `true` when the caller is the owner (or just claimed it), `false`
+    /// when another plan owns it (the caller shows the waiting sentence,
+    /// never the shared counter). Idempotent per plan: every poll repeats
+    /// the claim, and a plan that is already watching is never added twice
+    /// (the watcher set is what makes release order-independent — a departing
+    /// owner never hands the counter to a waiting plan).
+    fn claim_env_progress(&self, env_id: &str, digest: &str, method_id: &str) -> bool {
+        let mut owners = self
+            .env_progress_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::collections::hash_map::Entry;
+        match owners.entry((env_id.to_string(), digest.to_string())) {
+            Entry::Vacant(v) => {
+                let mut watchers = std::collections::HashSet::new();
+                watchers.insert(method_id.to_string());
+                v.insert(EnvProgressClaim {
+                    owner: method_id.to_string(),
+                    watchers,
+                });
+                true
+            }
+            Entry::Occupied(mut o) => {
+                let claim = o.get_mut();
+                if !claim.watchers.insert(method_id.to_string()) {
+                    // Already watching (an idempotent re-poll): the owner's
+                    // answer, or false for a plan that was watching before.
+                    return claim.owner == method_id;
+                }
+                false
+            }
+        }
+    }
+
+    /// This plan's env phase ended: it stops watching `(env_id, digest)`.
+    /// The claim survives while another plan still watches it — a waiting
+    /// plan never becomes the owner mid-download (deterministic), and the
+    /// artifact's next attempt in this run is claimed fresh once the last
+    /// watcher is gone.
+    fn release_env_progress(&self, env_id: &str, digest: &str, method_id: &str) {
+        let mut owners = self
+            .env_progress_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (env_id.to_string(), digest.to_string());
+        if let Some(claim) = owners.get_mut(&key) {
+            claim.watchers.remove(method_id);
+            if claim.watchers.is_empty() {
+                owners.remove(&key);
+            }
+        }
     }
 
     /// One state-machine step: patch the row, broadcast its `method` frame and
@@ -4049,6 +4424,7 @@ async fn start_run_inner(
         methods: Mutex::new(std::collections::HashMap::new()),
         job_ids: Mutex::new(std::collections::HashMap::new()),
         cap_guard: Mutex::new(cap_guard),
+        env_progress_owner: Mutex::new(std::collections::HashMap::new()),
         marker_plan,
     });
     // Pre-create the per-method control channels (a stop racing the spawn of a
@@ -5368,9 +5744,15 @@ async fn run_method_via_lanes(drive: Arc<RunDrive>, prepared: Arc<PreparedRun>, 
 
     // Admission (DEC-3/4): the jobs row is the slot + the cancel registration
     // + the provenance record. `register_cancel` BEFORE the admit: a stop
-    // racing the spawn is not lost (the provenance-verify discipline).
+    // racing the spawn is not lost (the provenance-verify discipline). The
+    // receiver is KEPT from registration — never re-subscribed after the
+    // Running patch — so a stop signalled while the row reads `running` is
+    // already on this receiver (a later `cancel_receiver` pick-up can miss a
+    // signal sent between the Running patch and the subscription, turning a
+    // stop-all's `running → stopped` into a method that waits out its own
+    // 30 s timeout — the runner's terminal-proof race).
     let job_id = Uuid::new_v4();
-    crate::modules::jobs::runtime::runtime().register_cancel(job_id);
+    let cancel = crate::modules::jobs::runtime::runtime().register_cancel(job_id);
     drive.record_job(&method_id, job_id);
     let label = drive
         .dir
@@ -5435,9 +5817,6 @@ async fn run_method_via_lanes(drive: Arc<RunDrive>, prepared: Arc<PreparedRun>, 
     // Execute (ITEM-9's seam), then the finally-shaped close: the admitted
     // jobs row is terminal on EVERY exit path (the provenance-verify
     // discipline — a running row holds a global slot forever).
-    let cancel = crate::modules::jobs::runtime::runtime()
-        .cancel_receiver(job_id)
-        .unwrap_or_else(|| watch::channel(false).1);
     let (sink, mut sink_rx) = RunMethodSink::channel();
     // The drainer: the executor's log lines + progress frames land in
     // `txr_run_logs` + the SSE stream (the pane streams during the run); it
@@ -5667,6 +6046,36 @@ impl RunDrive {
     }
 }
 
+/// The percent of one env poll (PLAN 4, bug-download-messages 4): `None`
+/// when the total is not a real size (0 or unknown) or the bytes have
+/// passed it; otherwise the ratio clamped to 0..100 — never an over-100
+/// read, never a percentage against a null/zero denominator.
+fn env_progress_pct(bytes: u64, total: u64) -> Option<f64> {
+    if total == 0 || bytes > total {
+        return None;
+    }
+    Some(((bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+/// The frame message of one env poll (PLAN 2 + 4, audit round): the owner's
+/// base/layer wording, or the waiting sentence of a later plan polling the
+/// same artifact — the SHARED BASE's sentence ("the shared base") for a base
+/// phase, the per-method layer's sentence for a layer phase.
+fn env_frame_message(owner: bool, base_phase: bool, method_id: &str) -> String {
+    if !owner {
+        return if base_phase {
+            ENV_PROGRESS_BASE_WAITING.to_string()
+        } else {
+            ENV_PROGRESS_WAITING.to_string()
+        };
+    }
+    if base_phase {
+        format!("{ENV_PROGRESS_BASE_MESSAGE_PREFIX}{method_id}")
+    } else {
+        format!("{ENV_PROGRESS_LAYER_MESSAGE_PREFIX}{method_id}")
+    }
+}
+
 /// The env phase: `downloading` while the base + layer `ensure` run (blocking
 /// on `spawn_blocking`), with the 500 ms status poll driving
 /// `bytes_downloaded` → row patch + `method`/`progress` frames. Stops cancel
@@ -5695,7 +6104,6 @@ async fn ensure_method_env(
     let layer_digest = layer.digest.clone();
     let layer_id = layer.env_id.clone();
     let base_id = env.base_id.clone();
-    let layer_size = env.layer_size.unwrap_or(0);
     let budget = crate::modules::sandbox::settings_cache::get(&drive.pool)
         .await
         .staging_budget();
@@ -5740,6 +6148,11 @@ async fn ensure_method_env(
     let env_poll = drive.env.clone();
     let base_r = base.clone();
     let layer_r = layer.clone();
+    // The failure payload's identifying copies: the provider's error carries
+    // neither the env id nor the source ref, and the orchestrator's one
+    // failure line names both (bug-download-messages audit 5).
+    let base_fail_r = base.clone();
+    let layer_fail_r = layer.clone();
     let budget_c = budget;
     // This method's stop signal for both calls: a stop below sets it, so a
     // call still waiting (on another method's download of the same env)
@@ -5747,13 +6160,32 @@ async fn ensure_method_env(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
     let ensure_task = tokio::task::spawn_blocking(move || {
-        let base_mount = env_ensure.ensure(&base_r, EnvKind::Base, budget_c, &stop_c)?;
-        let layer_mount = env_ensure.ensure(&layer_r, EnvKind::Layer, budget_c, &stop_c)?;
-        Ok::<_, AppError>((base_mount, layer_mount))
+        let base_mount = env_ensure
+            .ensure(&base_r, EnvKind::Base, budget_c, &stop_c)
+            .map_err(|error| EnvEnsureFailure {
+                env: base_fail_r,
+                error,
+            })?;
+        let layer_mount = env_ensure
+            .ensure(&layer_r, EnvKind::Layer, budget_c, &stop_c)
+            .map_err(|error| EnvEnsureFailure {
+                env: layer_fail_r,
+                error,
+            })?;
+        Ok::<_, EnvEnsureFailure>((base_mount, layer_mount))
     });
 
     let mut last_bytes = 0u64;
     let mut last_state = crate::modules::sandbox::method_env::MethodEnvState::NotDownloaded;
+    // Which artifact the last `last_bytes` belongs to (`None` = no poll yet):
+    // the base→layer switch resets the counter (PLAN 2).
+    let mut last_base_phase: Option<bool> = None;
+    // Whether the env poll wrote a `bytes_total` that is NOT the layer size
+    // (the base phase's `None` for an unlisted base size, or the base's own
+    // size while the base downloads): the env phase's end then writes the
+    // layer size back (the row's denominator is the LAYER's size whenever
+    // the manifest names it, as on main — bug-download-messages 3).
+    let mut bytes_total_dirty = false;
     let mut base_logged = false;
     let mut ensure_task_handle = ensure_task;
     let phase = loop {
@@ -5771,23 +6203,64 @@ async fn ensure_method_env(
                         break EnvPhase::Ready(EnvFacts {
                             base,
                             layer,
-                            base_digest,
-                            layer_digest,
+                            base_digest: base_digest.clone(),
+                            layer_digest: layer_digest.clone(),
                             image: env.image.clone(),
                         });
                     }
-                    Ok(Err(e)) => break EnvPhase::Failed(saved_model_env_failure(plan, env, env_failure_reason(&e))),
+                    Ok(Err(f)) => {
+                        // The RAW machinery error goes to the app log only
+                        // (bug-download-messages 1, audit 5: ONCE, at warn —
+                        // info for a user stop — with the method id, the env
+                        // id, the source ref and the code); the user-facing
+                        // reason carries the code's plain detail.
+                        log_env_failure(&plan.method_id, &f.env.env_id, &f.env.oci_ref, &f.error);
+                        break EnvPhase::Failed(saved_model_env_failure(
+                            plan,
+                            env,
+                            env_failure_reason(&f.error),
+                        ));
+                    }
                     Err(e) => break EnvPhase::Failed(execution_failure_reason(&AppError::internal_error(format!("env ensure task join: {e}")))),
                 }
             }
             _ = tokio::time::sleep(ENV_POLL_INTERVAL) => {
-                let st = env_poll.status(&layer_id);
+                // The artifact being fetched right now: the shared base
+                // first (its status is the row's while it is not Ready),
+                // then the method's layer (bug-download-messages 2). The
+                // denominator is `None` when the list does not name the
+                // size (audit 8: the row is patched `None`, never a `Some(0)`
+                // — "N MB" only in the UI, never "N of 0 MB").
+                let base_st = env_poll.status(&base_id);
+                let base_ready =
+                    base_st.state == crate::modules::sandbox::method_env::MethodEnvState::Ready;
+                let (env_id, digest, bytes, state, size_total, base_phase) = if base_ready {
+                    let layer_st = env_poll.status(&layer_id);
+                    (
+                        &layer_id,
+                        &layer_digest,
+                        layer_st.bytes_downloaded,
+                        layer_st.state,
+                        env.layer_size,
+                        false,
+                    )
+                } else {
+                    (
+                        &base_id,
+                        &base_digest,
+                        base_st.bytes_downloaded,
+                        base_st.state,
+                        env.base_size,
+                        true,
+                    )
+                };
                 // The deferred downloading patch (see above): only a real
-                // fetch counts. The row's `phase` follows the state; the
-                // progress frames carry the env phase either way.
+                // fetch counts, base or layer. The row's `phase` follows
+                // the state; the progress frames carry the env phase either
+                // way.
                 if !downloading_patched
-                    && (st.bytes_downloaded > 0
-                        || st.state == crate::modules::sandbox::method_env::MethodEnvState::Downloading)
+                    && (bytes > 0
+                        || state == crate::modules::sandbox::method_env::MethodEnvState::Downloading)
                 {
                     downloading_patched = true;
                     let patch = MethodPatch {
@@ -5798,37 +6271,80 @@ async fn ensure_method_env(
                         tracing::warn!(method_id = %plan.method_id, error = %e, "execution engine: downloading patch failed");
                     }
                 }
-                if st.bytes_downloaded != last_bytes || st.state != last_state {
-                    let changed = st.bytes_downloaded.saturating_sub(last_bytes);
-                    last_bytes = st.bytes_downloaded;
-                    last_state = st.state;
+                // One line per artifact (PLAN 4, audit round): the first plan
+                // of this run that polls the artifact owns its counter; a
+                // later plan shows no bytes and the waiting sentence until
+                // the artifact is ready — and a NON-OWNER stays on the
+                // non-owner path (never an owner-style "downloading {method}"
+                // line, never a bytes patch of the shared counter, even from
+                // a `Ready` entry).
+                let owner = drive.claim_env_progress(env_id, digest, &plan.method_id);
+                if !owner {
+                    if state == crate::modules::sandbox::method_env::MethodEnvState::Downloading {
+                        drive
+                            .broadcast_progress(
+                                &plan.method_id,
+                                Some(TxrPhase::Env),
+                                None,
+                                Some(env_frame_message(false, base_phase, &plan.method_id)),
+                            )
+                            .await;
+                    }
+                } else if (state == crate::modules::sandbox::method_env::MethodEnvState::Downloading
+                    || bytes > 0)
+                    && (bytes != last_bytes
+                        || state != last_state
+                        || last_base_phase != Some(base_phase))
+                {
+                    // The owner's counter. The reset happens here — on the
+                    // base→layer switch and whenever the counter drops (a
+                    // new claim's counter): the new value is taken as the
+                    // baseline, so a jump or a drop between polls is never
+                    // rendered as a delta (PLAN 2). A cache hit or a queued
+                    // artifact (Ready with no bytes) sends NOTHING — no
+                    // frame on the first tick or on the base→layer switch
+                    // unless a download is in flight or bytes flowed (audit
+                    // 3, as on main).
+                    last_base_phase = Some(base_phase);
+                    last_bytes = bytes;
+                    last_state = state;
+                    // The env poll's denominator is the artifact it is
+                    // showing: the base's (or NULL for an unlisted base size)
+                    // while the base is not ready, the layer's size once the
+                    // base is. A write that is not the layer's own size marks
+                    // the row dirty for the env phase's end restore.
+                    if size_total != env.layer_size {
+                        bytes_total_dirty = true;
+                    }
                     let patch = MethodPatch {
-                        bytes_downloaded: Some(st.bytes_downloaded),
+                        bytes_downloaded: Some(bytes),
+                        bytes_total: size_total,
+                        // An unknown size is written as NULL (audit 8) — never
+                        // a `Some(0)`: the F row reads "N MB" only, and the
+                        // row's denominator is never a fabricated zero.
+                        bytes_total_null: size_total.is_none(),
                         ..Default::default()
                     };
                     if let Err(e) = drive.patch(&plan.method_id, patch).await {
                         tracing::warn!(method_id = %plan.method_id, error = %e, "execution engine: byte patch failed");
                     }
-                    let pct = if layer_size > 0 {
-                        Some((st.bytes_downloaded as f64 / layer_size as f64) * 100.0)
-                    } else {
-                        None
-                    };
+                    // The percentage is sent only when the total is a real
+                    // size and the bytes have not passed it (PLAN 4):
+                    // otherwise no percentage, never an over-100 read.
+                    let pct = env_progress_pct(bytes, size_total.unwrap_or(0));
                     drive
                         .broadcast_progress(
                             &plan.method_id,
                             Some(TxrPhase::Env),
                             pct,
-                            Some(format!("downloading {} ({changed} bytes since last poll)", plan.method_id)),
+                            Some(env_frame_message(true, base_phase, &plan.method_id)),
                         )
                         .await;
                 }
-                // The base download's own line (the shared base is never a row
-                // counter — the row's bytes are the method's layer): the line
-                // lands ONCE per env phase when the base turns ready (the
-                // provider's cache makes later attempts instant).
+                // The base download's own line: the line lands ONCE per env
+                // phase when the base turns ready (the provider's cache
+                // makes later attempts instant).
                 if !base_logged {
-                    let base_st = env_poll.status(&base_id);
                     if base_st.state == crate::modules::sandbox::method_env::MethodEnvState::Ready {
                         base_logged = true;
                         drive
@@ -5863,10 +6379,37 @@ async fn ensure_method_env(
         }
     };
 
+    // The env phase is over. The row's `bytes_total` is the LAYER's size
+    // whenever the manifest names it — the insert's value for a cache hit
+    // (the poll wrote nothing), or written back here when the poll showed
+    // the base phase's denominator (the base size, or NULL for an unlisted
+    // base size — the honest "size unknown" while the BASE is on screen).
+    // A NULL may therefore be observed only DURING the base phase; once the
+    // env phase ends (ready, failed or stopped) the layer size is the
+    // row's, as on main (bug-download-messages 3).
+    if bytes_total_dirty {
+        if let Some(layer_size) = env.layer_size {
+            let patch = MethodPatch {
+                bytes_total: Some(layer_size),
+                bytes_total_null: false,
+                ..Default::default()
+            };
+            if let Err(e) = drive.patch(&plan.method_id, patch).await {
+                tracing::warn!(method_id = %plan.method_id, error = %e, "execution engine: env end byte total restore failed");
+            }
+        }
+    }
     // A stopped env phase left the ensure task to unwind itself (the cancel
     // was issued; the attempt's worker joins within the provider's own
     // CANCEL_JOIN_TIMEOUT) — the task handle is dropped, its result never
     // read, which is the honest post-cancel state.
+    // The one-line-per-artifact claims are released either way: this plan's
+    // env phase is over. The claim survives while another plan of this run
+    // still watches the artifact (a waiting plan never becomes the owner
+    // mid-download — deterministic), and is dropped when the last watcher
+    // leaves, so the artifact's next attempt is claimed fresh.
+    drive.release_env_progress(&base_id, &base_digest, &plan.method_id);
+    drive.release_env_progress(&layer_id, &layer_digest, &plan.method_id);
     phase
 }
 
@@ -5898,8 +6441,8 @@ fn saved_model_env_failure(
         .unwrap_or_else(|| plan.version.clone());
     TxrRunReason {
         detail: format!(
-            "This saved model was trained with {} {version}; {what} ({})",
-            plan.label, reason.detail
+            "This saved model was trained with {} {version}; {what}",
+            plan.label,
         ),
         code: reason.code,
     }
@@ -6809,6 +7352,326 @@ mod tests {
         );
     }
 
+    /// bug-download-messages 1 (PLAN 1): every download-failure code maps to
+    /// its OWN plain sentence — never the raw machinery text, no "oras", no
+    /// path, no "failed:" — and the `ENV_REPOSITORY_UNKNOWN` classification
+    /// tells the registry-unreachable story from the not-found story.
+    #[test]
+    fn env_failure_reason_details_are_plain_per_code() {
+        let raw_oras = "/data/txr/bin/oras` failed: dial tcp 5.188.86.42:443: i/o timeout";
+        let cases: &[(&str, &str, &str)] = &[
+            // (code, raw text, expected detail)
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "`/usr/bin/oras` failed: no such host registry.example",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "oras pull: failed to resolve: dial tcp 10.0.0.1:443: connection refused",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "dial tcp: lookup ghcr.io on 127.0.0.53:53: no such host",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "Get https://ghcr.io/v2/: dial tcp 1.2.3.4:443: i/o timeout",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "error during connect: TLS handshake timeout",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "network is unreachable",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            // The audit-round unreachable texts (bug-download-messages 4):
+            // each one alone gives the unreachable sentence.
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "context deadline exceeded",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "client.timeout exceeded while awaiting headers",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "connection reset by peer",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "no route to host",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "server misbehaving",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "temporary failure in name resolution",
+                "The method could not be downloaded: the registry could not be reached. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "manifest unknown: manifest unknown",
+                "The method could not be downloaded: it was not found in the registry.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "GET https://ghcr.io/v2/.../manifests/...: 404 Not Found",
+                "The method could not be downloaded: it was not found in the registry.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "name unknown: repository tinnlab/txr-method-env-layers not known",
+                "The method could not be downloaded: it was not found in the registry.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "not found",
+                "The method could not be downloaded: it was not found in the registry.",
+            ),
+            // The token rules (audit 4): a sha256 running through "404" is no
+            // not-found signal, and "tls" inside a digest or another token is
+            // no TLS failure — both give the generic sentence.
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "fetch failed for sha256:aa404bbccddeeff00112233445566778899aabbccddeeff0011223344556677",
+                "The method could not be downloaded.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "fetch failed for sha256:tls00112233445566778899aabbccddeeff00112233445566778899aabb",
+                "The method could not be downloaded.",
+            ),
+            (
+                "ENV_REPOSITORY_UNKNOWN",
+                "the stand-in answered with a made-up sentence",
+                "The method could not be downloaded.",
+            ),
+            (
+                "ENV_STAGING_TIMEOUT",
+                "`/usr/bin/oras` did not complete within 120s and was killed; last output: ...",
+                "The method could not be downloaded: the download did not finish in time. Check the internet connection and run again.",
+            ),
+            (
+                "ENV_VERIFY_FAILED",
+                "sha256 mismatch: /data/cache/aa unlike the pinned bb",
+                "The downloaded method did not match its record, so it was not used.",
+            ),
+            (
+                "ENV_DOWNLOAD_CANCELLED",
+                "the environment download was cancelled; last output: ...",
+                "The method download was stopped.",
+            ),
+            (
+                "ENV_REF_HOST_UNALLOWED",
+                "ref host evil.example.com is not one the app downloads from",
+                "The method could not be downloaded: its address is not one the app downloads from.",
+            ),
+            (
+                "ENV_KIND_INVALID",
+                "env rx-1 is not a base",
+                "The method's environment is not in a form the app can use.",
+            ),
+            (
+                "ENV_IMAGE_TOOL_MISSING",
+                "`oras` is not installed (looked in <app_data>/bin and PATH)",
+                "The method could not be downloaded: the app's download tool is missing. Reinstall the app.",
+            ),
+        ];
+        for (code, raw, expected) in cases {
+            let err = AppError::new(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                *code,
+                *raw,
+            );
+            let reason = env_failure_reason(&err);
+            assert_eq!(reason.code, *code, "{code}");
+            assert_eq!(reason.detail, *expected, "{code}: {raw}");
+            assert!(
+                !reason.detail.contains("oras"),
+                "no tool name in the detail for {code}: {}",
+                reason.detail
+            );
+            assert!(
+                !reason.detail.contains('/'),
+                "no path in the detail for {code}: {}",
+                reason.detail
+            );
+            assert!(
+                !reason.detail.contains("failed:"),
+                "no raw failure words in the detail for {code}: {}",
+                reason.detail
+            );
+        }
+
+        // The one-code table boundary: `ENV_TOOL_MISSING` (an older spelling
+        // no provider emits; kept passthrough) and the non-download codes
+        // keep today's raw detail — they are not download errors.
+        let old_tool = AppError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "ENV_TOOL_MISSING",
+            "`oras` is not installed",
+        );
+        assert_eq!(env_failure_reason(&old_tool).detail, "`oras` is not installed");
+        let layer = AppError::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "ENV_LAYER_MANIFEST_INVALID",
+            "manifest bytes are bad",
+        );
+        assert_eq!(env_failure_reason(&layer).detail, "manifest bytes are bad");
+
+        // The fallback: an unknown code is the engine's ENV_UNREADY with the
+        // plain sentence (never the raw text), and the raw text used above
+        // would not leak even under the old path's classification.
+        let stray = AppError::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "SOME_NEW_PROVIDER_CODE",
+            raw_oras,
+        );
+        let reason = env_failure_reason(&stray);
+        assert_eq!(reason.code, "ENV_UNREADY");
+        assert_eq!(reason.detail, "The method's environment could not be prepared.");
+    }
+
+    /// bug-download-messages 4 (PLAN 4): the percentage is sent only when
+    /// the total is a real size and the bytes have not passed it; the ratio
+    /// never leaves 0..100.
+    #[test]
+    fn env_progress_pct_is_none_outside_zero_to_total_and_clamped() {
+        assert_eq!(env_progress_pct(0, 0), None, "total 0 → no percentage");
+        assert_eq!(env_progress_pct(50, 0), None, "total 0 → no percentage");
+        assert_eq!(env_progress_pct(300, 250), None, "bytes over total → no percentage");
+        assert_eq!(env_progress_pct(160 * 1024 * 1024, 250 * 1024 * 1024), Some(64.0));
+        assert_eq!(env_progress_pct(250 * 1024 * 1024, 250 * 1024 * 1024), Some(100.0));
+        assert_eq!(env_progress_pct(0, 250 * 1024 * 1024), Some(0.0));
+    }
+
+    /// bug-download-messages 2/4 (PLAN 2 + 4): the frame message is the
+    /// owner's base/layer wording, or the waiting sentence of a later plan
+    /// of the same env id.
+    #[test]
+    fn env_frame_message_names_the_artifact_or_the_wait() {
+        assert_eq!(
+            env_frame_message(true, true, "landmark-cox-current"),
+            "downloading the shared base for landmark-cox-current"
+        );
+        assert_eq!(
+            env_frame_message(true, false, "landmark-cox-current"),
+            "downloading landmark-cox-current"
+        );
+        assert_eq!(
+            env_frame_message(false, true, "landmark-cox-current"),
+            ENV_PROGRESS_BASE_WAITING,
+            "a non-owner of the SHARED BASE (another method of the family) waits on the base itself"
+        );
+        assert_eq!(
+            env_frame_message(false, false, "landmark-cox-current"),
+            ENV_PROGRESS_WAITING,
+            "a non-owner of the layer waits for the same method's download"
+        );
+    }
+
+    /// bug-download-messages 1 + audit 5: the RAW machinery error goes to the
+    /// app log — at warn, ONCE, with the method id, the env id, the source
+    /// (oci ref) and the code (no duplicate raw text) — while a USER STOP
+    /// (`ENV_DOWNLOAD_CANCELLED`) logs at INFO, not warn. The reason itself
+    /// never carries it (the app-log line is its only user-facing route).
+    #[test]
+    fn env_failure_raw_error_goes_to_the_app_log() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_target(true)
+            .finish();
+        let raw =
+            "`/data/txr/bin/oras` failed: dial tcp 5.188.86.42:443: i/o timeout (last output: eof)";
+        let err = AppError::new(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "ENV_REPOSITORY_UNKNOWN",
+            raw,
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            // The warm-up registers the failure callsite and the rebuild
+            // recomputes the process-global interest against this scoped
+            // subscriber — a parallel sibling test's first visit (no scoped
+            // subscriber on its thread) cannot silently disable this scope's
+            // events (bug-download-messages audit 9).
+            let warm = AppError::new(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "ENV_REPOSITORY_UNKNOWN",
+                "the warm-up error text",
+            );
+            log_env_failure("landmark-cox-current", "base-r", "ghcr.io/tinnlab/txresbench-env", &warm);
+            tracing::callsite::rebuild_interest_cache();
+            log_env_failure("landmark-cox-current", "base-r", "ghcr.io/tinnlab/txresbench-env", &err);
+            let cancelled = AppError::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                crate::modules::sandbox::method_env::ENV_DOWNLOAD_CANCELLED_CODE,
+                "the environment download was cancelled",
+            );
+            log_env_failure(
+                "landmark-cox-current",
+                "landmark-cox-current",
+                "ghcr.io/tinnlab/txr-method-env-layers@sha256:aa",
+                &cancelled,
+            );
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("landmark-cox-current"), "method id logged: {out}");
+        assert!(out.contains("base-r"), "env id logged: {out}");
+        assert!(
+            out.contains("ghcr.io/tinnlab/txresbench-env"),
+            "the source ref is logged: {out}"
+        );
+        assert!(out.contains("ENV_REPOSITORY_UNKNOWN"), "code logged: {out}");
+        assert!(out.contains(&raw.to_string()), "the raw error text is logged: {out}");
+        // The raw text is logged ONCE: the `error=` field, never also in the
+        // message (the message is the constant).
+        assert_eq!(out.matches(&raw.to_string()).count(), 1, "raw error once: {out}");
+        assert!(out.contains("WARN"), "a real failure is a warn: {out}");
+        assert!(
+            out.contains("INFO") && out.contains("ENV_DOWNLOAD_CANCELLED"),
+            "a user stop is an info, not a warn: {out}"
+        );
+    }
+
     #[test]
     fn per_method_cpus_is_the_lane_floor() {
         assert_eq!(per_method_cpus(8, 3), 2, "floor(8/3)");
@@ -7282,6 +8145,385 @@ mod tests {
         );
     }
 
+    /// bug-download-messages 2 (PLAN 2) + audit 8: while the shared base is
+    /// not ready the row carries the BASE's bytes with `bytes_total: None`
+    /// (this list has no `bases` record — an unknown size is written as
+    /// `None` from the poll, never a `Some(0)`; the UI reads "N MB" only);
+    /// once the base turns ready the row switches to the LAYER's bytes
+    /// against the manifest size.
+    #[tokio::test]
+    async fn env_poll_shows_base_bytes_then_layer_bytes() {
+        let _g = rootfs::scoped_data_root(test_data_dir("env-poll-base-layer"));
+        let pool = merged_pool().await;
+        let runtime = Arc::new(RunRuntime::new());
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(3500)));
+        // The base downloads first (its fake 64 KiB/s: 90 KiB turns ready in
+        // ~1.4 s), then the layer for the rest of the phase.
+        env.set(
+            "base-r",
+            EnvPolicy::Downloading {
+                total: 90 * 1024,
+            },
+        );
+        env.set(
+            "landmark-cox-current",
+            EnvPolicy::Downloading {
+                total: 250 * 1024 * 1024,
+            },
+        );
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let req = cohort_run_request(&["landmark-cox-current"], 1, true);
+        let summary = start_run(pool.clone(), runtime, env, executor, owner(), req)
+            .await
+            .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let entry = crate::modules::method_list::builtin()
+            .env_for("landmark-cox-current")
+            .expect("entry");
+        let mut saw_base = false;
+        let mut saw_layer = false;
+        for _ in 0..150 {
+            let methods = repo.methods_for_run(summary.id).await.expect("methods");
+            if let Some(m) = methods.first() {
+                if m.bytes_downloaded > 0 && m.bytes_total.is_none() {
+                    saw_base = true;
+                }
+                if m.bytes_downloaded > 0 && m.bytes_total == Some(entry.size_bytes as i64) {
+                    saw_layer = true;
+                }
+            }
+            if saw_base && saw_layer {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            saw_base,
+            "the base's bytes were the row's while the base was downloading \
+             (denominator None = size not listed, never Some(0))"
+        );
+        assert!(
+            saw_layer,
+            "the row switched to the layer's bytes against the manifest size"
+        );
+        let row = wait_terminal(&repo, summary.id).await;
+        assert_eq!(row.status().expect("parses"), TxrRunStatus::Finished);
+        let methods = repo.methods_for_run(summary.id).await.expect("methods");
+        assert_eq!(methods[0].state, "finished");
+    }
+
+    /// bug-download-messages 3: the BASE phase's "size unknown" NULL (this
+    /// list has no `bases` record, so the base's denominator is unlisted) is a
+    /// LIVE-phase fact only — once the env phase ends (here the layer's
+    /// `ENV_STAGING_TIMEOUT` failure), the row's `bytes_total` is the LAYER's
+    /// manifest size again (as on main: the poll never leaves a changed
+    /// denominator behind, and a cache hit with nothing downloading writes
+    /// nothing — the insert's value stays).
+    #[tokio::test]
+    async fn env_poll_restores_the_layer_size_when_the_env_phase_ends() {
+        let _g = rootfs::scoped_data_root(test_data_dir("env-poll-restore"));
+        let pool = merged_pool().await;
+        let runtime = Arc::new(RunRuntime::new());
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(1500)));
+        // The base downloads (unlisted size → the row shows NULL), then the
+        // layer is REFUSED: the env phase ends failed with a NULL still on
+        // the row — the exact shape the env phase's end must restore.
+        env.set(
+            "base-r",
+            EnvPolicy::Downloading {
+                total: 90 * 1024,
+            },
+        );
+        env.set(
+            "landmark-cox-current",
+            EnvPolicy::Fail {
+                code: "ENV_STAGING_TIMEOUT",
+            },
+        );
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let req = cohort_run_request(&["landmark-cox-current"], 2, true);
+        let summary = start_run(pool.clone(), runtime, env, executor, owner(), req)
+            .await
+            .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let entry = crate::modules::method_list::builtin()
+            .env_for("landmark-cox-current")
+            .expect("entry");
+        let mut saw_base_null = false;
+        for _ in 0..150 {
+            let methods = repo.methods_for_run(summary.id).await.expect("methods");
+            if let Some(m) = methods.first() {
+                if m.bytes_downloaded > 0 && m.bytes_total.is_none() {
+                    saw_base_null = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_base_null,
+            "the base phase showed the row's size as unknown (NULL, never Some(0))"
+        );
+        let row = wait_terminal(&repo, summary.id).await;
+        assert_eq!(row.status().expect("parses"), TxrRunStatus::Finished);
+        let methods = repo.methods_for_run(summary.id).await.expect("methods");
+        assert_eq!(methods[0].state, "failed");
+        assert_eq!(
+            methods[0].bytes_total,
+            Some(entry.size_bytes as i64),
+            "the env phase's end wrote the layer's manifest size back over the \
+             base phase's NULL"
+        );
+    }
+
+    /// bug-download-messages 3: a CACHE hit (base and layer Ready, nothing
+    /// downloading) sends no bytes patch at all — the row keeps the size the
+    /// insert gave it (the layer's manifest size), never NULL, never a
+    /// different denominator.
+    #[tokio::test]
+    async fn env_poll_cache_hit_keeps_the_insert_layer_size() {
+        let _g = rootfs::scoped_data_root(test_data_dir("env-poll-cache-hit"));
+        let pool = merged_pool().await;
+        let runtime = Arc::new(RunRuntime::new());
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(5)));
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let req = cohort_run_request(&["landmark-cox-current"], 2, true);
+        let summary = start_run(pool.clone(), runtime, env, executor, owner(), req)
+            .await
+            .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let entry = crate::modules::method_list::builtin()
+            .env_for("landmark-cox-current")
+            .expect("entry");
+        let row = wait_terminal(&repo, summary.id).await;
+        assert_eq!(row.status().expect("parses"), TxrRunStatus::Finished);
+        let methods = repo.methods_for_run(summary.id).await.expect("methods");
+        let m = &methods[0];
+        assert_eq!(m.state, "finished");
+        assert_eq!(
+            m.bytes_total,
+            Some(entry.size_bytes as i64),
+            "the insert's layer size is the row's denominator (no NULL, no \
+             other size)"
+        );
+        assert_eq!(m.bytes_downloaded, 0, "a cache hit downloaded nothing");
+    }
+
+    /// bug-download-messages 4 (PLAN 4, audit round): two plans of one run
+    /// sharing ONE artifact (two saved models of one method at the same
+    /// layer version, and the shared base) give ONE progress line — exactly
+    /// one row polls/pushes the shared counter, the other shows no bytes and
+    /// carries the waiting frame message (pinned by `env_frame_message`'s
+    /// own test). The claim is keyed on (env_id, digest) so a different
+    /// layer file is its own download; here BOTH files are the same, so the
+    /// claims collide. Deterministic: the watcher set makes the outcome
+    /// independent of who releases first (the audit's race — a departing
+    /// owner used to hand the counter to the waiting plan).
+    #[tokio::test]
+    async fn two_plans_of_one_env_share_one_progress_counter() {
+        let root = test_data_dir("env-shared-counter");
+        let _ = std::fs::remove_dir_all(&root);
+        let _g = rootfs::scoped_data_root(root.clone());
+        let pool = merged_pool().await;
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(1500)));
+        env.set(
+            "landmark-cox-current",
+            EnvPolicy::Downloading {
+                total: 250 * 1024 * 1024,
+            },
+        );
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let (host, _) = host_and_other_arch();
+        let method = "landmark-cox-current";
+        // The SAME layer file (and the same base file) for both models: the
+        // two plans wait for ONE download of ONE artifact, so exactly one
+        // owns the counter (a different layer digest would be a separate
+        // download with its own claim — not the shared-counter case).
+        let layer = "3c".repeat(32);
+        let base = "2b".repeat(32);
+        let assets = vec![
+            saved_model(&root, "m-old", method, &layer, &base, Some(host)),
+            saved_model(&root, "m-new", method, &layer, &base, Some(host)),
+        ];
+        let summary = start_run(
+            pool.clone(),
+            Arc::new(RunRuntime::new()),
+            env,
+            executor,
+            owner(),
+            reuse_request(assets),
+        )
+        .await
+        .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let _ = wait_terminal(&repo, summary.id).await;
+        let rows = repo.methods_for_run(summary.id).await.expect("methods");
+        assert_eq!(rows.len(), 2);
+        let with_bytes = rows.iter().filter(|r| r.bytes_downloaded > 0).count();
+        let without_bytes = rows.iter().filter(|r| r.bytes_downloaded == 0).count();
+        assert_eq!(
+            with_bytes, 1,
+            "exactly one plan owns the shared counter; the rows' bytes: {:?}",
+            rows.iter()
+                .map(|r| (r.method_id.clone(), r.bytes_downloaded))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            without_bytes, 1,
+            "the other plan shows no bytes: {:?}",
+            rows.iter()
+                .map(|r| (r.method_id.clone(), r.bytes_downloaded))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            rows.iter().all(|r| r.state == "finished"),
+            "both models ran (the second waited for the env, never failed): {:?}",
+            rows.iter()
+                .map(|r| (r.method_id.clone(), r.state.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// bug-download-messages 4 (audit round): the SHARED BASE is claimed on
+    /// (base id, digest) and two DIFFERENT methods of one language family
+    /// that are both in their env phase give ONE base-owner frame
+    /// ("downloading the shared base for …") and ONE base-waiter frame
+    /// ("waiting: the shared base is downloading" — never "another model of
+    /// this method", the base is not this method's own). Each method then
+    /// owns its own layer.
+    #[tokio::test]
+    async fn two_methods_share_one_base_one_waits() {
+        let _g = rootfs::scoped_data_root(test_data_dir("env-shared-base"));
+        let pool = merged_pool().await;
+        let runtime = Arc::new(RunRuntime::new());
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(1500)));
+        // The base download is still in flight through both 500 ms polls
+        // (128 KiB at the fake 64 KiB/s = 2 s > the 1.5 s ensure delay).
+        env.set(
+            "base-r",
+            EnvPolicy::Downloading {
+                total: 128 * 1024,
+            },
+        );
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let req = cohort_run_request(&["landmark-cox-current", "cox-baseline-delta"], 2, true);
+        let summary = start_run(pool.clone(), runtime.clone(), env, executor, owner(), req)
+            .await
+            .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let mut rx = runtime.subscribe(summary.id).expect("under cap → Some");
+        let _ = wait_terminal(&repo, summary.id).await;
+        let mut env_frames: Vec<String> = Vec::new();
+        while let Ok(Ok(event)) = rx.try_recv() {
+            let dbg = format!("{event:?}");
+            // The SSE `progress` events (the env poll's frames); the debug
+            // view carries the payload's JSON in the `data` field.
+            if dbg.contains("event: progress") {
+                env_frames.push(dbg);
+            }
+        }
+        let owner_frames: Vec<&String> = env_frames
+            .iter()
+            .filter(|d| d.contains("downloading the shared base for "))
+            .collect();
+        let waiter_frames: Vec<&String> = env_frames
+            .iter()
+            .filter(|d| d.contains(ENV_PROGRESS_BASE_WAITING))
+            .collect();
+        assert!(
+            !owner_frames.is_empty(),
+            "one method owns the shared base's counter: {env_frames:#?}"
+        );
+        assert!(
+            !waiter_frames.is_empty(),
+            "the other method waits on the shared base: {env_frames:#?}"
+        );
+        // The owner and the waiter are ONE method each (the poll repeats its
+        // frame per changed tick — the method set is what the claim pins).
+        let owner_names: std::collections::HashSet<&str> = owner_frames
+            .iter()
+            .map(|d| {
+                if d.contains("landmark-cox-current") {
+                    "landmark-cox-current"
+                } else {
+                    "cox-baseline-delta"
+                }
+            })
+            .collect();
+        let waiter_names: std::collections::HashSet<&str> = waiter_frames
+            .iter()
+            .map(|d| {
+                if d.contains("landmark-cox-current") {
+                    "landmark-cox-current"
+                } else {
+                    "cox-baseline-delta"
+                }
+            })
+            .collect();
+        assert_eq!(owner_names.len(), 1, "one base-owner: {env_frames:#?}");
+        assert_eq!(waiter_names.len(), 1, "one base-waiter: {env_frames:#?}");
+        assert!(
+            owner_names != waiter_names,
+            "the waiter is a DIFFERENT method: {env_frames:#?}"
+        );
+        assert!(
+            env_frames
+                .iter()
+                .all(|d| !d.contains(&ENV_PROGRESS_WAITING)),
+            "a non-owner of the base never reads the per-method layer waiting line: {env_frames:#?}"
+        );
+        let rows = repo.methods_for_run(summary.id).await.expect("methods");
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().all(|r| r.state == "finished"),
+            "both methods ran: {:?}",
+            rows.iter()
+                .map(|r| (r.method_id.clone(), r.state.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// bug-download-messages 4 (audit 3): a CACHED base and layer (Ready, no
+    /// bytes) send NO "downloading" frame — no frame on the first tick, no
+    /// frame on the base→layer switch unless a download is in flight or
+    /// bytes flowed (as on main).
+    #[tokio::test]
+    async fn cached_base_and_layer_send_no_downloading_frame() {
+        let _g = rootfs::scoped_data_root(test_data_dir("env-cached-no-frame"));
+        let pool = merged_pool().await;
+        let runtime = Arc::new(RunRuntime::new());
+        // No policies → both artifacts are Ready from the first poll (the
+        // cache hit); the delay keeps the env phase alive across the 500 ms
+        // polls so the poll's gating is what is under test.
+        let env = Arc::new(FakeEnv::new(Duration::from_millis(1500)));
+        let executor = Arc::new(FakeExecutor::new(Duration::ZERO));
+        let req = cohort_run_request(&["landmark-cox-current"], 1, true);
+        let summary = start_run(pool.clone(), runtime.clone(), env, executor, owner(), req)
+            .await
+            .expect("create");
+
+        let repo = TxrRepository::new(pool.clone());
+        let mut rx = runtime.subscribe(summary.id).expect("under cap → Some");
+        let _ = wait_terminal(&repo, summary.id).await;
+        let mut env_frames: Vec<String> = Vec::new();
+        while let Ok(Ok(event)) = rx.try_recv() {
+            let dbg = format!("{event:?}");
+            if dbg.contains("event: progress") {
+                env_frames.push(dbg);
+            }
+        }
+        assert!(
+            env_frames.is_empty(),
+            "a cache hit sends no env progress frame at all: {env_frames:#?}"
+        );
+        let row = repo.methods_for_run(summary.id).await.expect("methods");
+        assert_eq!(row[0].state, "finished");
+    }
+
     #[tokio::test]
     async fn a_finished_train_method_records_its_timing_sample() {
         // qa-fixes2 ITEM-6 (R2-3): the estimate calibration memory — a
@@ -7586,6 +8828,11 @@ mod tests {
         assert_eq!(row.env_arch.as_deref(), Some(host));
         assert_eq!(row.env_layer_tag, asset.env.layer_tag, "the model's recorded tag");
         assert_eq!(row.env_base_tag, None);
+        // bug-download-messages 4: the denominator of an unknown-size
+        // artifact is written by the env poll when it runs (0 — the UI then
+        // reads "N MB" only); here the stub env answers before the first
+        // 500 ms poll (the `biased` ensure arm wins), so the row keeps the
+        // insert's null — the honest unchanged record of a no-poll phase.
         assert_eq!(row.bytes_total, None, "the list does not know the old file's size");
     }
 
@@ -7853,6 +9100,12 @@ mod tests {
         pub(super) calls: Arc<Mutex<Vec<SeamCall>>>,
         /// `Some` = the next call fails with this `(exit_code, timed_out)`.
         fail: Arc<Mutex<Option<(i32, bool)>>>,
+        /// `Some((call_index, exit_code, timed_out))` = the call at this
+        /// 0-based index among the seam's calls fails (a reuse run's cohort
+        /// call is index 1); the alternative to [`fail`] for a failure that
+        /// must come AFTER an earlier successful call. Only one of the two
+        /// may be set in a test.
+        pub(super) fail_at: Arc<Mutex<Option<(usize, i32, bool)>>>,
     }
 
     impl FakeStackRunSeam {
@@ -7860,6 +9113,7 @@ mod tests {
             Arc::new(Self {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 fail: Arc::new(Mutex::new(None)),
+                fail_at: Arc::new(Mutex::new(None)),
             })
         }
     }
@@ -7916,10 +9170,9 @@ mod tests {
             let scored = Self::read_scored(&req.bundle_dir);
             let params = Self::read_params(&req.bundle_dir);
             let has_train = req.bundle_dir.join("train").is_dir();
-            self.calls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(SeamCall {
+            let call_index = {
+                let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+                calls.push(SeamCall {
                     mode: req.mode,
                     mount: req
                         .model
@@ -7930,6 +9183,8 @@ mod tests {
                     params,
                     has_train,
                 });
+                calls.len() - 1
+            };
             // The mount is verified like the service's verify-before-bind.
             if let Some(m) = &req.model {
                 let digest = crate::modules::sandbox::stack::tree_sha256(&m.host_path)?;
@@ -7967,13 +9222,21 @@ mod tests {
                 status: "done".to_string(),
                 detail: serde_json::Value::Null,
             });
-            // The scripted failure arm (a non-zero exit / a timeout).
-            let (exit_code, timed_out) = self
-                .fail
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .unwrap_or((0, false));
+            // The scripted failure arm (a non-zero exit / a timeout): the
+            // indexed [`fail_at`] (a call AFTER an earlier success) wins over
+            // the next-call [`fail`]; the tests set only one of the two.
+            let (exit_code, timed_out) = {
+                let at = self.fail_at.lock().unwrap_or_else(|e| e.into_inner());
+                match *at {
+                    Some((i, c, t)) if i == call_index => (c, t),
+                    _ => self
+                        .fail
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .unwrap_or((0, false)),
+                }
+            };
             if exit_code != 0 || timed_out {
                 // A failed call writes the outputs the sandbox would have — a
                 // partial file is exactly what a real timeout leaves behind.
@@ -10887,6 +12150,161 @@ mod tests {
         req
     }
 
+    /// [`cohort_patients_table`] with the PFS columns replaced by the given
+    /// per-patient `(time, event)` cells (an empty cell = no pfs value at
+    /// all, so progression is not readable for that patient) — the OS columns
+    /// keep the fixture's, so death stays the learnable second outcome. The
+    /// ids stay the fixture's `C01..` so the predict-file subsetting matches.
+    fn cohort_patients_with_pfs(
+        pfs: &[(Option<&str>, Option<&str>)],
+    ) -> crate::modules::file_validator::types::ParsedTable {
+        let mut rows = Vec::new();
+        for (i, (t, e)) in pfs.iter().enumerate() {
+            let n = i + 1;
+            rows.push(vec![
+                Some(format!("C{n:02}")),
+                t.map(|s| s.to_string()),
+                e.map(|s| s.to_string()),
+                Some((120 + n * 10).to_string()),
+                Some(if n % 3 == 0 { "1" } else { "0" }.to_string()),
+            ]);
+        }
+        crate::modules::file_validator::types::ParsedTable {
+            source: crate::modules::file_validator::types::ParsedTableSource {
+                name: "fixture.csv".to_string(),
+                format: crate::modules::file_validator::types::TableFormat::Csv,
+            },
+            header_row: 1,
+            columns: [
+                "patient_id".to_string(),
+                "pfs_days".to_string(),
+                "pfs_event".to_string(),
+                "os_days".to_string(),
+                "os_event".to_string(),
+            ]
+            .to_vec(),
+            rows,
+        }
+    }
+
+    /// [`cohort_patients_table`] with EVERY outcome cell empty (the pfs and
+    /// os columns are present — the required column set — but every cell is
+    /// blank, and no response column exists): not one patient carries any
+    /// outcome to learn, so the cohort's own train bundle refuses with
+    /// [`bundle::BundleError::NoTrainingPatient`] at `min_draws`.
+    fn cohort_patients_with_no_outcomes(
+        n: usize,
+    ) -> crate::modules::file_validator::types::ParsedTable {
+        let rows = (0..n)
+            .map(|i| {
+                vec![
+                    Some(format!("C{:02}", i + 1)),
+                    None,
+                    None,
+                    None,
+                    None,
+                ]
+            })
+            .collect();
+        crate::modules::file_validator::types::ParsedTable {
+            source: crate::modules::file_validator::types::ParsedTableSource {
+                name: "fixture.csv".to_string(),
+                format: crate::modules::file_validator::types::TableFormat::Csv,
+            },
+            header_row: 1,
+            columns: [
+                "patient_id".to_string(),
+                "pfs_days".to_string(),
+                "pfs_event".to_string(),
+                "os_days".to_string(),
+                "os_event".to_string(),
+            ]
+            .to_vec(),
+            rows,
+        }
+    }
+
+    /// One data-carrying reuse of the risk-only fixture model over a CUSTOM
+    /// cohort patients table (the run's own side; the predict measurements
+    /// are the same patients'), with the asset carrying `conversions`: runs
+    /// the executor against the scripted seam and returns the verdict, the
+    /// run dir and the seam's calls.
+    async fn cohort_reuse_with_patients(
+        name: &str,
+        patients: crate::modules::file_validator::types::ParsedTable,
+        conversions: predictions::Conversions,
+    ) -> (MethodOutcome, PathBuf, Vec<SeamCall>) {
+        let _g = rootfs::scoped_data_root(test_data_dir(name));
+        let pool = merged_pool().await;
+        let seam = FakeStackRunSeam::new();
+        let exec = StackMethodExecutor::with_seam(pool, seam.clone());
+        let run_dir = rootfs::data_root();
+        let (asset_dir, digest) = fixture_asset(&run_dir);
+        make_method_dirs(&run_dir, "m-1");
+        let mut req = cohort_reuse_request(&asset_dir, &digest, "ctdna-tf-four-group");
+        req.input.patients = Some(patients.clone());
+        req.input.measurements = cohort_measurements_table_n(patients.rows.len());
+        req.input.predict_measurements = Some(cohort_measurements_table_n(patients.rows.len()));
+        req.model_ids[0].conversions = conversions;
+        let prepared = prepare_run(
+            &req.input,
+            &req.config,
+            TxrRunMode::Reuse,
+            &req.method_ids,
+            &req.model_ids,
+        )
+        .expect("the custom-cohort reuse fixture validates");
+        let (train, predict) = reuse_sides_with_a_smaller_predict_file(&prepared);
+        let (mut ctx, _cancel) = executor_ctx(
+            &run_dir,
+            "m-1",
+            Some(train),
+            Some(predict),
+            prepared.predict_patients.clone(),
+            false,
+            RunTarget::ReuseModel {
+                asset: req.model_ids[0].clone(),
+            },
+        );
+        ctx.config = req.config.clone();
+        let outcome = exec.execute(ctx).await.expect("verdict");
+        let calls = seam.calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (outcome, run_dir, calls)
+    }
+
+    /// The shown chance column is the SAVED map applied to the predict
+    /// surface's OWN risks (the scripted seam's per-call formula) — the
+    /// predict-only arm's rule — so the test sees that no cohort call's rows
+    /// were stitched in. A predict-surface patient the cut predict file never
+    /// scored keeps its own skipped note (the fixture cuts the bundle to the
+    /// first 12 cohort patients while the predict patients table keeps the
+    /// whole cohort).
+    fn assert_saved_conversion_chances(
+        run_dir: &Path,
+        predict_scored: &[String],
+        conversion: &predictions::Conversion,
+    ) {
+        let rows = recorded_chances(run_dir);
+        let scored: std::collections::BTreeSet<&str> =
+            predict_scored.iter().map(String::as_str).collect();
+        assert!(
+            rows.len() >= predict_scored.len(),
+            "the predict surface's rows (plus the skipped ones)"
+        );
+        for (id, p, note) in &rows {
+            if scored.contains(id.as_str()) {
+                let risk = seam_risk(predict_scored, id).expect("every surface patient is scored");
+                let want = conversion.apply(Some(risk)).expect("a scored risk");
+                assert_eq!(p, &format!("{want:.6}"), "{id}: the saved map of its own risk");
+                assert!(note.is_empty(), "{id}");
+            } else {
+                assert!(p.is_empty(), "{id}: a skipped patient has no chance");
+                assert!(!note.is_empty(), "{id}: the skipped reason is kept");
+            }
+        }
+    }
+
+
     /// The reuse fixture's prepared sides with the predict file kept whole
     /// AND three patients the cohort never saw appended (X31..X33, the same
     /// 3-draw pattern as C01): the predict surface is a strict superset of
@@ -11470,29 +12888,525 @@ mod tests {
         );
     }
 
-    /// Brief 4: a data-carrying reuse whose cohort is too small for the
-    /// cross-check is refused with the train path's
-    /// `BUNDLE_CROSSCHECK_TOO_SMALL` — before ANY container call (the check
-    /// is part of the cohort bundle stage, ahead of the predict-surface
-    /// call). A predict-only reuse (no cohort at all) and a
-    /// native-probability model (no conversion to cross-check) are never
-    /// refused by this.
+    /// Brief 1: a data-carrying reuse whose cohort is too small for the
+    /// cross-check FALLS BACK to the model's SAVED conversion instead of
+    /// refusing — this test REPLACES the old refusal pin
+    /// `executor_reuse_refuses_a_cohort_too_small_for_the_crosscheck`, on the
+    /// same 14-patient fixture (14 < 15 = [`bundle::CROSSCHECK_MIN_PATIENTS`]:
+    /// the cohort's bundles still build — every outcome has 14 eligible
+    /// patients, >= MIN_TRAINING_PATIENTS — but some fold's training part has
+    /// only 14 - ceil(14/3) = 9 < 10 known labels, the train path's refusal,
+    /// recomputed below to prove THIS test exercises condition (b)). The run
+    /// now finishes Converted: the shown rows are the predict-surface ones
+    /// with the saved map's chances, the ONLY container call is the
+    /// predict-surface one (zero COHORT calls — the `BUNDLE_CROSSCHECK_TOO_
+    /// SMALL` refusal came before any cohort call) and conversions.json is
+    /// the saved map, exactly as a predict-only reuse records it.
     #[tokio::test]
-    async fn executor_reuse_refuses_a_cohort_too_small_for_the_crosscheck() {
-        let _g = rootfs::scoped_data_root(test_data_dir("executor-reuse-too-small"));
+    async fn executor_reuse_falls_back_to_the_saved_conversion_on_a_too_small_cohort() {
+        let n = bundle::CROSSCHECK_MIN_PATIENTS - 1;
+        let saved = saved_logistic_map();
+        let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+            "executor-reuse-too-small",
+            cohort_patients_table_n(n),
+            saved.clone(),
+        )
+        .await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted));
+        assert_eq!(
+            calls.len(),
+            1,
+            "the predict-surface call only — no cohort call (the too-small \
+             refusal came before it)"
+        );
+        assert_eq!(calls[0].mode, MethodRunMode::ReuseModel);
+        assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+        assert_eq!(
+            predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+            saved,
+            "the saved map, recorded as the predict-only arm records it"
+        );
+    }
+
+    /// Brief 1 (condition b): a cohort AT or above
+    /// [`bundle::CROSSCHECK_MIN_PATIENTS`] whose labels do NOT give both
+    /// classes (only the label condition fails — the size is fine) falls back
+    /// to the saved conversion instead of refusing: an all-censored-before-
+    /// the-look-ahead cohort (every pfs follow-up ends before the horizon —
+    /// no label at all) and a one-class cohort (every event by the
+    /// look-ahead — nobody followed beyond it). Both finish Converted with
+    /// the saved map's chances on the predict surface's rows, one call.
+    #[tokio::test]
+    async fn executor_reuse_falls_back_for_censored_and_one_class_cohorts() {
+        let all_censored: Vec<(Option<&str>, Option<&str>)> =
+            (0..30).map(|_| (Some("100"), Some("0"))).collect();
+        let one_class: Vec<(Option<&str>, Option<&str>)> =
+            (0..30).map(|_| (Some("100"), Some("1"))).collect();
+        for (name, pfs) in [
+            ("executor-reuse-censored", all_censored),
+            ("executor-reuse-one-class", one_class),
+        ] {
+            let saved = saved_logistic_map();
+            let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+                name,
+                cohort_patients_with_pfs(&pfs),
+                saved.clone(),
+            )
+            .await;
+            assert_eq!(
+                outcome.state,
+                TxrMethodState::Finished,
+                "{name}: {:?}",
+                outcome.reason
+            );
+            assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted), "{name}");
+            assert_eq!(
+                calls.len(),
+                1,
+                "{name}: the predict-surface call only — no cohort call"
+            );
+            assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+            assert_eq!(
+                predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+                saved,
+                "{name}: the saved map recorded"
+            );
+        }
+    }
+
+    /// Brief 1 (condition a): a cohort whose own train call has NO learnable
+    /// outcome (every outcome's eligible patients are below
+    /// [`bundle::MIN_TRAINING_PATIENTS`] — an effectively empty outcome
+    /// column for learning) no longer refuses the method with
+    /// `BUNDLE_NO_LEARNABLE_OUTCOME`: the run falls back to the saved
+    /// conversion (Converted), with only the predict-surface call (no cohort
+    /// call) and the saved map recorded.
+    #[tokio::test]
+    async fn executor_reuse_falls_back_when_no_outcome_is_learnable() {
+        let n = bundle::MIN_TRAINING_PATIENTS - 1;
+        let saved = saved_logistic_map();
+        let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+            "executor-reuse-no-learnable",
+            cohort_patients_table_n(n),
+            saved.clone(),
+        )
+        .await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted));
+        assert_eq!(
+            calls.len(),
+            1,
+            "the predict-surface call only — the cohort stage is skipped for \
+             a cohort with no learnable outcome"
+        );
+        assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+        assert_eq!(
+            predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+            saved
+        );
+    }
+
+    /// Brief 1: the fallback with a saved model that has NO usable
+    /// conversion (it kept none) — the same too-small cohort still succeeds:
+    /// prob_source `none`, every scored row carries the existing predict-only
+    /// note, no conversions.json is written, and the one predict-surface
+    /// call runs (no cohort call).
+    #[tokio::test]
+    async fn executor_reuse_falls_back_with_no_usable_saved_conversion() {
+        let n = bundle::CROSSCHECK_MIN_PATIENTS - 1;
+        let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+            "executor-reuse-too-small-no-map",
+            cohort_patients_table_n(n),
+            predictions::Conversions::new(),
+        )
+        .await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::None));
+        assert_eq!(outcome.coverage.as_ref().map(|c| c.scored), Some(0));
+        let rows = recorded_chances(&run_dir);
+        assert!(!rows.is_empty());
+        let scored: std::collections::BTreeSet<&str> =
+            calls[0].scored.iter().map(String::as_str).collect();
+        for (id, p, note) in &rows {
+            assert!(p.is_empty(), "{id}: no probability");
+            if scored.contains(id.as_str()) {
+                assert_eq!(
+                    note,
+                    "no native probability, and this saved model has no score-to-chance conversion (it was saved before the app kept one)"
+                );
+            } else {
+                assert!(!note.is_empty(), "{id}: the skipped reason is kept");
+            }
+        }
+        assert!(
+            !run_dir
+                .join("output/m-1")
+                .join(predictions::CONVERSIONS_FILE)
+                .exists(),
+            "nothing was applied, nothing recorded"
+        );
+        assert_eq!(
+            calls.len(),
+            1,
+            "the predict-surface call only — no cohort call"
+        );
+    }
+
+    /// Brief 1 (condition c): a cohort that PASSES the cross-check (its
+    /// strata outcome is the learned DEATH outcome — the run's shown
+    /// progression column is empty, so the bundle learns only death; the
+    /// strata and the fit therefore read different outcomes) but whose FULL
+    /// conversion cannot be fitted (no usable progression (score, label)
+    /// pair — n == 0) falls back AFTER the cohort call: the run finishes
+    /// Converted, the shown rows are the predict surface's OWN rows (never
+    /// the cohort call's stitched values) and conversions.json is the saved
+    /// map.
+    #[tokio::test]
+    async fn executor_reuse_falls_back_when_the_cohort_fit_has_no_usable_pairs() {
+        // pfs columns entirely empty: progression is not learned (the shown
+        // outcome), death is (30 eligible) — the cross-check stratifies on
+        // death and passes, then the full fit on progression has no pair.
+        let empty: Vec<(Option<&str>, Option<&str>)> = (0..30).map(|_| (None, None)).collect();
+        let saved = saved_logistic_map();
+        let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+            "executor-reuse-fit-no-pairs",
+            cohort_patients_with_pfs(&empty),
+            saved.clone(),
+        )
+        .await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted));
+        assert_eq!(
+            calls.len(),
+            2,
+            "the predict-surface call + the cohort call (the fit refusal comes \
+             AFTER the cohort call)"
+        );
+        // The shown rows are the predict surface's OWN — its 12 patients with
+        // the saved map's chances, never the cohort call's 30 stitched rows
+        // (the helper proves the chance values come from the predict call's
+        // risks); the count is the surface's 12 + the 18 predict-table
+        // patients the cut bundle never scored.
+        assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+        let chance = bundle::parse_csv(
+            &std::fs::read_to_string(run_dir.join("output/m-1/chance.csv")).unwrap(),
+        )
+        .unwrap();
+        let ids = chance.col("patient_id").unwrap();
+        assert_eq!(ids.len(), 30, "the predict surface + its skipped rows");
+        assert_eq!(
+            predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+            saved,
+            "the saved map recorded by the fallback"
+        );
+    }
+
+    /// Brief 2 (the `BUNDLE_NO_TRAINING_PATIENT` arm of condition (a)): a
+    /// cohort whose pfs, os AND response cells are ALL empty — not one
+    /// patient carries any outcome to learn, so the first-stage train bundle
+    /// gets no row at all — no longer refuses the method with
+    /// `BUNDLE_NO_TRAINING_PATIENT`: it is the same "cannot fit" cause as
+    /// [`bundle::BundleError::NoLearnableOutcome`], so the run falls back to
+    /// the saved conversion (Converted), with only the predict-surface call
+    /// (no cohort call — the fallback is marked before the cohort stage is
+    /// even entered) and the saved map recorded.
+    #[tokio::test]
+    async fn executor_reuse_falls_back_when_the_cohort_has_no_outcome_data_at_all() {
+        let saved = saved_logistic_map();
+        let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+            "executor-reuse-no-outcome-data",
+            cohort_patients_with_no_outcomes(30),
+            saved.clone(),
+        )
+        .await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted));
+        assert_eq!(
+            calls.len(),
+            1,
+            "the predict-surface call only — no cohort call (the \
+             BUNDLE_NO_TRAINING_PATIENT cause is the first-stage mark)"
+        );
+        assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+        assert_eq!(
+            predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+            saved,
+            "the saved map, recorded as the predict-only arm records it"
+        );
+    }
+
+    /// Brief 1 (condition c) at the FOLD level: a cohort that PASSES the
+    /// cross-check AND whose FULL conversion can be fitted, but where ONE
+    /// fold's training part (the OTHER folds' patients) carries no usable
+    /// progression (score, label) pair — n == 0 there — falls back to the
+    /// saved conversion AFTER the cohort call, exactly like the full-fit
+    /// case. Construction: every patient keeps the fixture's DEATH follow-up
+    /// (the cohort learns death only — a single progression pair stays below
+    /// [`bundle::MIN_TRAINING_PATIENTS`], so the cross-check stratifies on
+    /// death and passes while the conversion fits progression), and that ONE
+    /// progression label belongs to a patient a probe places in fold 0 — so
+    /// fold 0's training part has no progression label at all while the full
+    /// fit (and the other two folds) have one.
+    #[tokio::test]
+    async fn executor_reuse_falls_back_when_one_fold_fit_has_no_usable_pairs() {
+        let saved = saved_logistic_map();
+        // Probe 1 (the no-progression cohort): the folds, which depend on the
+        // DEATH strata alone — progression is not learned in either the blank
+        // or the single-pair shape (0 or 1 eligible patients), so these are
+        // the folds the real run uses.
+        let blank: Vec<(Option<&str>, Option<&str>)> = (0..30).map(|_| (None, None)).collect();
+        let kept_patient = {
+            let _g = rootfs::scoped_data_root(test_data_dir("executor-reuse-fold-c-probe"));
+            let run_dir = rootfs::data_root();
+            let (asset_dir, digest) = fixture_asset(&run_dir);
+            make_method_dirs(&run_dir, "m-1");
+            let mut req = cohort_reuse_request(&asset_dir, &digest, "ctdna-tf-four-group");
+            req.input.patients = Some(cohort_patients_with_pfs(&blank));
+            req.input.measurements = cohort_measurements_table_n(30);
+            req.input.predict_measurements = Some(cohort_measurements_table_n(30));
+            req.model_ids[0].conversions = saved.clone();
+            let prepared = prepare_run(
+                &req.input,
+                &req.config,
+                TxrRunMode::Reuse,
+                &req.method_ids,
+                &req.model_ids,
+            )
+            .expect("the probe fixture validates");
+            let train = prepared
+                .train
+                .clone()
+                .expect("the Files-mode reuse carries the cohort");
+            let facts = crate::modules::method_list::builtin()
+                .method("ctdna-tf-four-group")
+                .expect("facts");
+            let (folds, train_bundle) = reuse_fixture_crosscheck(&train, facts, &req.config, 4, 2);
+            train_bundle
+                .patient_ids
+                .iter()
+                .zip(&folds)
+                .find(|(_, f)| **f == 0)
+                .map(|(id, _)| id.clone())
+                .expect("fold 0 has a patient")
+        };
+        // The real cohort: every patient keeps the fixture's DEATH follow-up
+        // (death is the one learned outcome — one progression pair stays
+        // below [`bundle::MIN_TRAINING_PATIENTS`], so the cross-check
+        // stratifies on death and passes) and the ONE progression pair,
+        // followed BEYOND the look-ahead (label 0 — one usable pair for the
+        // FULL fit), on the patient probe 1 placed in fold 0.
+        let idx: usize = kept_patient[1..]
+            .parse::<usize>()
+            .expect("the C<nn> id is 1-based")
+            .checked_sub(1)
+            .expect("1-based id");
+        let mut pfs: Vec<(Option<&str>, Option<&str>)> = vec![(None, None); 30];
+        pfs[idx] = (Some("300"), Some("0"));
+        let patients = cohort_patients_with_pfs(&pfs);
+
+        // Probe 2 (the real cohort): the SAME bundle constructions the
+        // executor uses — the cross-check passes; the FULL conversion fits
+        // (its one (score, label) pair is usable, so this is NOT the full-fit
+        // (c) case); and fold 0's training part — the OTHER folds' patients,
+        // exactly the `other_ids` of the per-fold fit — has NO usable pair,
+        // the fold-level (c) case. The cohort scores are the scripted seam's
+        // deterministic per-row hazards over the cohort call's scored ids
+        // (the test bundle over the cohort itself, SORTED — the same ids the
+        // executor's cohort call writes).
+        {
+            let _g = rootfs::scoped_data_root(test_data_dir("executor-reuse-fold-c-probe2"));
+            let run_dir = rootfs::data_root();
+            let (asset_dir, digest) = fixture_asset(&run_dir);
+            make_method_dirs(&run_dir, "m-1");
+            let mut req = cohort_reuse_request(&asset_dir, &digest, "ctdna-tf-four-group");
+            req.input.patients = Some(patients.clone());
+            req.input.measurements = cohort_measurements_table_n(30);
+            req.input.predict_measurements = Some(cohort_measurements_table_n(30));
+            req.model_ids[0].conversions = saved.clone();
+            let prepared = prepare_run(
+                &req.input,
+                &req.config,
+                TxrRunMode::Reuse,
+                &req.method_ids,
+                &req.model_ids,
+            )
+            .expect("the real-cohort fixture validates");
+            let train = prepared
+                .train
+                .clone()
+                .expect("the Files-mode reuse carries the cohort");
+            let facts = crate::modules::method_list::builtin()
+                .method("ctdna-tf-four-group")
+                .expect("facts");
+            let (folds, train_bundle) = reuse_fixture_crosscheck(&train, facts, &req.config, 4, 2);
+            let settings = method_bundle_settings(&req.config, 4);
+            let bundles = method_bundles(&train, None, facts, &settings, 2).expect("bundles");
+            assert_eq!(
+                bundles.test.scored, train_bundle.patient_ids,
+                "the cohort call scores the whole cohort, sorted"
+            );
+            let outcomes_csv = bundle::parse_csv(
+                &train_bundle
+                    .files
+                    .iter()
+                    .find(|f| f.name == "outcomes.csv")
+                    .expect("outcomes.csv")
+                    .csv,
+            )
+            .expect("the bundle's own CSV parses");
+            let spec = predictions::PredictionSpec::new(facts);
+            let cohort_map: std::collections::BTreeMap<String, Option<f64>> =
+                train_bundle
+                    .patient_ids
+                    .iter()
+                    .map(|id| (id.clone(), seam_risk(&bundles.test.scored, id)))
+                    .collect();
+            predictions::fit_recalibration(
+                &spec,
+                &outcomes_csv,
+                &cohort_map,
+                "progression",
+                Some(238.0),
+            )
+            .expect("the FULL conversion fits — its one (score, label) pair is usable");
+            let fold_of: std::collections::BTreeMap<String, usize> = train_bundle
+                .patient_ids
+                .iter()
+                .zip(&folds)
+                .map(|(id, k)| (id.clone(), *k))
+                .collect();
+            assert_eq!(
+                fold_of[&kept_patient], 0,
+                "probe 1 predicted the kept patient's fold"
+            );
+            let other_ids: std::collections::BTreeSet<String> = train_bundle
+                .patient_ids
+                .iter()
+                .filter(|id| fold_of[id.as_str()] != 0)
+                .cloned()
+                .collect();
+            let fold_outcomes = predictions::outcomes_for_patients(&outcomes_csv, &other_ids);
+            let other_folds: std::collections::BTreeMap<String, Option<f64>> = cohort_map
+                .iter()
+                .filter(|(id, _)| other_ids.contains(id.as_str()))
+                .map(|(id, r)| (id.clone(), *r))
+                .collect();
+            let fold_fit = predictions::fit_recalibration(
+                &spec,
+                &fold_outcomes,
+                &other_folds,
+                "progression",
+                Some(238.0),
+            );
+            assert!(
+                matches!(
+                    fold_fit,
+                    Err(predictions::CalibrationError::NoUsableTrainingData { .. })
+                ),
+                "fold 0's training part has no usable pair: {fold_fit:?}"
+            );
+        }
+
+        // The run: the fallback fires in the per-fold fit, AFTER the cohort
+        // call — Converted, the predict surface's own rows with the saved
+        // map, and the saved map recorded.
+        let (outcome, run_dir, calls) =
+            cohort_reuse_with_patients("executor-reuse-fold-c", patients, saved.clone()).await;
+        assert_eq!(outcome.state, TxrMethodState::Finished, "{:?}", outcome.reason);
+        assert_eq!(outcome.prob_source, Some(TxrProbSource::Converted));
+        assert_eq!(
+            calls.len(),
+            2,
+            "the predict-surface call + the cohort call (the fold-level refusal \
+             comes AFTER the cohort call, in the per-fold fit)"
+        );
+        assert_saved_conversion_chances(&run_dir, &calls[0].scored, &saved["progression@238"]);
+        assert_eq!(
+            predictions::read_conversions(&run_dir, "m-1").expect("recorded"),
+            saved,
+            "the saved map recorded by the fallback"
+        );
+    }
+
+    /// Brief 2: the censored/one-class fallback with a saved model that has
+    /// NO usable conversion (it kept none) — the same 30-patient
+    /// all-censored-before-the-look-ahead and one-class cohorts still
+    /// succeed: prob_source `none`, every scored row carries the predict-only
+    /// "saved before the app kept one" note, no conversions.json is written,
+    /// and the one predict-surface call runs (no cohort call).
+    #[tokio::test]
+    async fn executor_reuse_falls_back_with_no_saved_map_for_censored_and_one_class_cohorts() {
+        let all_censored: Vec<(Option<&str>, Option<&str>)> =
+            (0..30).map(|_| (Some("100"), Some("0"))).collect();
+        let one_class: Vec<(Option<&str>, Option<&str>)> =
+            (0..30).map(|_| (Some("100"), Some("1"))).collect();
+        for (name, pfs) in [
+            ("executor-reuse-censored-no-map", all_censored),
+            ("executor-reuse-one-class-no-map", one_class),
+        ] {
+            let (outcome, run_dir, calls) = cohort_reuse_with_patients(
+                name,
+                cohort_patients_with_pfs(&pfs),
+                predictions::Conversions::new(),
+            )
+            .await;
+            assert_eq!(
+                outcome.state,
+                TxrMethodState::Finished,
+                "{name}: {:?}",
+                outcome.reason
+            );
+            assert_eq!(outcome.prob_source, Some(TxrProbSource::None), "{name}");
+            assert_eq!(outcome.coverage.as_ref().map(|c| c.scored), Some(0), "{name}");
+            let rows = recorded_chances(&run_dir);
+            assert!(!rows.is_empty(), "{name}");
+            let scored: std::collections::BTreeSet<&str> =
+                calls[0].scored.iter().map(String::as_str).collect();
+            for (id, p, note) in &rows {
+                assert!(p.is_empty(), "{name} {id}: no probability");
+                if scored.contains(id.as_str()) {
+                    assert_eq!(
+                        note,
+                        "no native probability, and this saved model has no score-to-chance conversion (it was saved before the app kept one)",
+                        "{name} {id}: the predict-only note"
+                    );
+                } else {
+                    assert!(!note.is_empty(), "{name} {id}: the skipped reason is kept");
+                }
+            }
+            assert!(
+                !run_dir
+                    .join("output/m-1")
+                    .join(predictions::CONVERSIONS_FILE)
+                    .exists(),
+                "{name}: nothing was applied, nothing recorded"
+            );
+            assert_eq!(
+                calls.len(),
+                1,
+                "{name}: the predict-surface call only — no cohort call"
+            );
+        }
+    }
+
+    /// Brief 1: a REAL container failure during the cohort path (the cohort
+    /// call itself, the second call) still fails the method — it is not one
+    /// of the "cannot fit" conditions, so no fallback happens: the executor
+    /// surfaces the typed PREDICTION_INVALID failure (the drive records it as
+    /// the method's failure), and no chance column is served.
+    #[tokio::test]
+    async fn executor_reuse_cohort_call_failure_still_fails_the_method() {
+        let _g = rootfs::scoped_data_root(test_data_dir("executor-reuse-cohort-failure"));
         let pool = merged_pool().await;
         let seam = FakeStackRunSeam::new();
+        *seam.fail_at.lock().unwrap_or_else(|e| e.into_inner()) = Some((1, 3, false));
         let exec = StackMethodExecutor::with_seam(pool, seam.clone());
         let run_dir = rootfs::data_root();
         let (asset_dir, digest) = fixture_asset(&run_dir);
         make_method_dirs(&run_dir, "m-1");
-        let method = "ctdna-tf-four-group";
-        // 14 < 15 = [`bundle::CROSSCHECK_MIN_PATIENTS`]: the cohort's
-        // bundles still build (every outcome has 14 eligible patients,
-        // >= MIN_TRAINING_PATIENTS), but some fold's training part has only
-        // 14 - ceil(14/3) = 9 < 10 known labels — the train path's refusal.
-        let n = bundle::CROSSCHECK_MIN_PATIENTS - 1;
-        let req = small_cohort_reuse_request(&asset_dir, &digest, method, n);
+        let mut req = cohort_reuse_request(&asset_dir, &digest, "ctdna-tf-four-group");
+        req.model_ids[0].conversions = saved_logistic_map();
         let prepared = prepare_run(
             &req.input,
             &req.config,
@@ -11500,16 +13414,12 @@ mod tests {
             &req.method_ids,
             &req.model_ids,
         )
-        .expect("the small-cohort reuse fixture validates");
+        .expect("the full-cohort reuse fixture validates");
         let (train, predict) = reuse_sides_with_a_smaller_predict_file(&prepared);
-        let facts = crate::modules::method_list::builtin()
-            .method(method)
-            .expect("facts");
-
         let (mut ctx, _cancel) = executor_ctx(
             &run_dir,
             "m-1",
-            Some(train.clone()),
+            Some(train),
             Some(predict),
             prepared.predict_patients.clone(),
             false,
@@ -11518,30 +13428,19 @@ mod tests {
             },
         );
         ctx.config = req.config.clone();
-        // The refusal is [`cohort_folds`]'s OWN over the same cohort bundle,
-        // code and detail — the one construction the train path refuses on.
-        let settings = method_bundle_settings(&ctx.config, ctx.cpus);
-        let bundles = method_bundles(&train, None, facts, &settings, ctx.min_draws)
-            .expect("the 14-patient cohort's bundles still build");
-        let needs = needs_list(facts, &bundles.train.outcomes, &settings);
-        let displayed = run_task(facts, ctx.config.endpoint, settings.look_ahead_day);
-        let refusal = cohort_folds(&bundles.train, &needs, &displayed, &settings)
-            .expect_err("14 patients: some fold's training part has fewer than 10 known labels");
-
-        let outcome = exec.execute(ctx).await.expect("verdict");
-        assert_eq!(outcome.state, TxrMethodState::Failed);
-        let reason = outcome.reason.expect("a failure reason");
-        assert_eq!(
-            (reason.code.as_str(), reason.detail),
-            (refusal.code(), refusal.to_string())
-        );
-        let calls = seam.calls.lock().unwrap_or_else(|e| e.into_inner());
+        let err = exec
+            .execute(ctx)
+            .await
+            .err()
+            .expect("the cohort call failure is surfaced as an Err, never an Ok fallback verdict");
+        assert_eq!(err.error_code(), "PREDICTION_INVALID");
+        assert!(err.to_string().contains("exit code 3"), "{err}");
+        let calls = seam.calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(calls.len(), 2, "the predict-surface call + the failed cohort call");
         assert!(
-            calls.is_empty(),
-            "zero container calls for a too-small cohort (the predict-surface \
-             call is skipped too: the cohort stage comes first)"
+            !run_dir.join("output/m-1/chance.csv").exists(),
+            "no shown column when the cohort call failed"
         );
-        drop(calls);
     }
 
     /// A native-probability saved model (landmark-cox-current declares

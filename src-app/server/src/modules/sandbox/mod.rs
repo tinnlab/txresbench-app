@@ -105,10 +105,15 @@
 pub mod backend;
 pub mod cgroup;
 pub mod config;
-// CPU-slot leases for concurrent WSL runs (DEC-12's thread rule; only the
-// Windows run path uses them at run time, so the module compiles on every
-// platform and its tests run in the Linux gate — see the module doc).
+// CPU-slot leases for concurrent runs (DEC-12's thread rule): the Windows path
+// hands them to the WSL agent, and the Linux host runner pins bwrap to them —
+// so the module compiles on every platform and its tests run in the Linux gate
+// (see the module doc).
 pub mod cpu_slots;
+// CPU-slot → CPU resolution + the pre_exec pin for the Linux host runner
+// (mirrors the guest agent's `cpu_pin`). The mapping is pure and tested on
+// every platform; the libc calls are Linux-gated.
+pub mod cpu_pin;
 pub mod env_id;
 pub mod env_image;
 // macOS: stacked method runs execute in a per-run libkrun microVM (the base +

@@ -608,8 +608,10 @@ mod tests {
         assert_eq!(value["reason"]["code"], "ENV_TOOL_MISSING");
         assert!(value["reason"]["internal_detail"].as_str().unwrap().contains("<app_data>"));
 
-        // A non-passthrough env error (path + tool in the text) → the same
-        // env sentence, because the code reads ENV_UNREADY.
+        // A non-passthrough env error (path + tool in the text): the mapper
+        // itself is plain now (bug-download-messages 1 — the raw text goes to
+        // the app log, the detail is the code's own sentence), so the
+        // boundary has nothing to rewrite at the producers' source.
         let path_err = AppError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "SANDBOX_START_FAILED",
@@ -618,8 +620,16 @@ mod tests {
         let reason = env_failure_reason(&path_err);
         let mut value = json!({ "reason": reason });
         let hits = sanitise_json(&mut value);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(value["reason"]["detail"], ENV_NOT_AVAILABLE);
+        assert_eq!(
+            hits.len(),
+            0,
+            "the env mapper is clean at the source: {hits:#?}"
+        );
+        assert_eq!(
+            value["reason"]["detail"],
+            "The method's environment could not be prepared."
+        );
+        assert!(value["reason"].get("internal_detail").is_none());
 
         // An executor failure with a tool path → the method sentence.
         let exec_err = AppError::new(

@@ -1,19 +1,25 @@
-#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 
-//! The WSL run-agent CPU-slot allocator (DEC-12's thread rule, enforced in WSL
-//! by the agent's pinning).
+//! The run CPU-slot allocator (DEC-12's thread rule, enforced by the WSL
+//! agent's pinning and, since the many-core fix, by the Linux host runner's
+//! own pinning — [`super::cpu_pin`]).
 //!
 //! The app decides each method's CPU count with DEC-12: `per_method_cpus` =
 //! `clamp(cpus / at_a_time, 1, 4)` over the host CPU count, so all methods
 //! running at once ask for at most the PC's CPU count — but on Windows nothing
-//! enforced it. This allocator gives each concurrent WSL run `n_cpu` slots of
+//! enforced it. This allocator gives each concurrent run `n_cpu` slots of
 //! its own: runs get DIFFERENT slots while there are enough, and share the
 //! least-used ones when there are not. It never waits and never fails a run
-//! for a slot shortage (the agent's pinning is best-effort).
+//! for a slot shortage (the pinning is best-effort).
 //!
-//! Only the Windows run path uses the allocator at run time; the module is
-//! compiled on every platform (no cfg) so its tests run in the Linux gate too
-//! — hence the dead-code allow for non-Windows builds.
+//! The Windows run path hands the lease's slots to the WSL agent (which maps
+//! them to WSL's own CPUs), and the Linux host runner resolves them against
+//! the server's own `sched_getaffinity` and pins the bwrap child to the
+//! resulting CPUs — so on both systems the visible CPU count matches the
+//! budget. Only the macOS VM path does not use the allocator at run time (the
+//! VM is sized by its vCPU count); the module is compiled on every platform
+//! (no cfg) so its tests run in the Linux gate too — hence the dead-code
+//! allow for the mac-only build.
 
 use std::sync::{Arc, Mutex, OnceLock};
 

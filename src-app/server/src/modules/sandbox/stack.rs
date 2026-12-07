@@ -14,7 +14,11 @@
 //!   the verified read-only /model bind (INV-4; always --ro-bind, never
 //!     --bind — TEST-05),
 //!   the extra mounts (/input RO, /output RW),
-//!   SIGBENCH_MODE + OMP/OPENBLAS/MKL_NUM_THREADS overrides,
+//!   SIGBENCH_MODE + the thread-budget overrides — every variable of
+//!     `THREAD_CAP_VARS` (OpenMP/OpenBLAS/MKL, TensorFlow, numexpr,
+//!     numba, loky, polars, rayon and R's pools; see sandbox.rs) set to
+//!     n_cpu, so the budget caps every pool that sizes itself by the
+//!     VISIBLE cores while the sandbox runs under prlimit --nproc=512,
 //!   then the shipped FIFO / seccomp / `--` / prlimit / bash tail.
 //! ```
 //!
@@ -57,7 +61,7 @@ use sha2::{Digest, Sha256};
 use txresbench_core::AppError;
 
 use super::env_id::is_valid_env_id;
-use super::sandbox::build_bwrap_argv;
+use super::sandbox::{build_bwrap_argv, THREAD_CAP_VARS};
 use super::settings::SandboxResourceLimits;
 use super::types::{ExtraMount, HardeningCapabilities, MountMode, SandboxContext};
 
@@ -240,8 +244,10 @@ pub struct MethodRunRequest {
     /// DEC-6); required for `FitOnly`/`FitPredict`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_out_dir: Option<PathBuf>,
-    /// Per-run CPU cap: `OMP/OPENBLAS/MKL_NUM_THREADS` are set to this value
-    /// (after the prefix's `1` defaults — last-wins, TEST-05).
+    /// Per-run CPU cap: the thread-pool environment variables of the
+    /// OpenMP, BLAS, TensorFlow, numexpr, numba, loky, polars, rayon and R
+    /// pools are set to this value, after the defaults of 1, so the last one
+    /// wins.
     pub n_cpu: u32,
     /// Optional wall-clock timeout override (seconds); the run seam clamps it
     /// to the admin cap exactly like `clamp_timeout`.
@@ -645,16 +651,21 @@ pub(crate) fn build_stacked_bwrap_argv(
         block.push("PATH".into());
         block.push(format!("{METHOD_PACKAGES_DIR}/bin:{}", super::sandbox::SANDBOX_PATH));
     }
-    // Thread overrides AFTER the prefix's `1` defaults (last-wins, TEST-05).
+    // Budget overrides AFTER the prefix's `1` defaults (last-wins, TEST-05):
+    // EVERY variable of THREAD_CAP_VARS — OpenMP/OpenBLAS/MKL, TensorFlow's
+    // intra/inter-op pools, numexpr, numba, loky, polars, rayon, R's
+    // data.table + mclapply pools, the OpenMP hard limit — is capped at
+    // n_cpu, so no pool can size itself by the VISIBLE cores and blow past
+    // `prlimit --nproc=512` (the 192-core "pthread_create() failed" abort).
     // `n_cpu <= 1` emits nothing (the prefix default is `1`), which keeps the
     // builder byte-identical to the shipped argv when nothing is stacked
     // (TEST-02). A `0` would be OpenMP's "auto" — clamp to 1.
     let threads = n_cpu.max(1);
     if threads > 1 {
         let t = threads.to_string();
-        for var in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"] {
+        for var in THREAD_CAP_VARS {
             block.push("--setenv".into());
-            block.push(var.into());
+            block.push((*var).into());
             block.push(t.clone());
         }
     }
@@ -2177,17 +2188,30 @@ mod tests {
         let a1 = stacked(&[], &[], None, 1, None);
         let a0 = stacked(&[], &[], None, 0, None);
         assert_eq!(a1, a0);
-        let omp1 = rpos(&a1, "OMP_NUM_THREADS").expect("prefix default present");
-        assert_eq!(
-            a1[omp1 + 1],
-            "1",
-            "n_cpu 1 leaves the prefix's 1 default (no override)"
-        );
+        // The n_cpu = 1 case is capped THROUGH THE PREFIX: every budgeted
+        // variable arrives at `1`, so a non-stacked run cannot see the host's
+        // visible cores either (that is what made the 192-core abort possible
+        // at the default).
+        for var in THREAD_CAP_VARS {
+            let at = rpos(&a1, var).unwrap_or_else(|| panic!("{var} prefix default present"));
+            assert_eq!(
+                a1[at + 1],
+                "1",
+                "{var}: n_cpu 1 leaves the prefix's 1 default (no override)"
+            );
+        }
 
-        // Override present only when n_cpu > 1 (and it is the LAST occurrence).
+        // Override present only when n_cpu > 1 (last-wins, TEST-05): every
+        // variable of the list is raised to n_cpu AFTER the prefix's `1`, so
+        // the LAST occurrence carries the budget for every pool.
         let a4 = stacked(&[], &[], None, 4, None);
-        let omp = rpos(&a4, "OMP_NUM_THREADS").expect("override for n_cpu 4");
-        assert_eq!(a4[omp + 1], "4");
+        for var in THREAD_CAP_VARS {
+            let last = rpos(&a4, var).unwrap_or_else(|| panic!("{var} override for n_cpu 4"));
+            assert_eq!(a4[last + 1], "4", "{var} capped at n_cpu");
+            let first = pos(&a4, var).expect("prefix occurrence present");
+            assert_eq!(a4[first + 1], "1", "{var} prefix default still first");
+            assert!(first < last, "{var} override after the prefix default (last-wins)");
+        }
 
         // The builder refuses an unvalidated entry (nothing is emitted).
         let bad: Vec<String> = vec!["/usr".into()];

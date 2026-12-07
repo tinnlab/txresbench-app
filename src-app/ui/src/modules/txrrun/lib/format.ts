@@ -200,11 +200,14 @@ export function estimateQualityWord(quality: TimingQuality | null | undefined): 
 /** One megabyte, as the boards' "MB" unit is applied to the byte counters. */
 const MB = 1024 * 1024
 
-/** Bytes → the boards' "N of M MB" line, or "N MB" when the total is null. */
+/** Bytes → the boards' "N of M MB" line. The bytes alone when the total is
+ *  missing/0, rounds to 0 MB (a sub-MB total is no denominator), or the
+ *  bytes are already over the total (bug-download-messages 4 + audit 7:
+ *  never a "N of 0 MB", never an over-100 "N of M MB"). */
 export function formatBytes(done: number, total: number | null): string {
   const doneMb = Math.round(done / MB)
-  if (total === null) return `${doneMb} MB`
-  return `${doneMb} of ${Math.round(total / MB)} MB`
+  const totalKnown = total !== null && total > 0 && Math.round(total / MB) > 0 && done <= total
+  return totalKnown ? `${doneMb} of ${Math.round(total / MB)} MB` : `${doneMb} MB`
 }
 
 /**

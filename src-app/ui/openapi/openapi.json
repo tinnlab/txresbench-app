@@ -11363,7 +11363,7 @@
             ]
           },
           "n_cpu": {
-            "description": "Per-run CPU cap: `OMP/OPENBLAS/MKL_NUM_THREADS` are set to this value\n (after the prefix's `1` defaults — last-wins, TEST-05).",
+            "description": "Per-run CPU cap: the thread-pool environment variables of the\n OpenMP, BLAS, TensorFlow, numexpr, numba, loky, polars, rayon and R\n pools are set to this value, after the defaults of 1, so the last one\n wins.",
             "type": "integer",
             "format": "uint32",
             "minimum": 0

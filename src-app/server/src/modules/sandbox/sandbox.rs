@@ -66,6 +66,38 @@ pub(crate) const SANDBOX_PATH: &str =
 pub(crate) const ROOTFS_BIND_PATHS: [&str; 6] =
     ["usr", "etc/ssl/certs", "etc/resolv.conf", "etc/alternatives", "etc/R", "opt"];
 
+/// Every environment variable that must carry the per-run CPU budget, in argv
+/// order. The sandbox prefix sets each to `1` (the default budget), and the
+/// stacked override (`stack::build_stacked_bwrap_argv`) raises each to the
+/// per-method `n_cpu` cap AFTER the prefix (last-wins) — ONE list, used in
+/// BOTH places, so the two cannot drift. These libraries size their thread
+/// pools by the VISIBLE cores while the sandbox runs under
+/// `prlimit --nproc=512`: on a many-core host that auto-detect loses against
+/// RLIMIT_NPROC and the run aborts (the 3 TensorFlow methods fail at fit,
+/// `pthread_create() failed`). The first three are the original
+/// BLAS/LAPACK + OpenMP trio (kept in their pin order); the rest cap
+/// TensorFlow's intra/inter-op pools, numexpr, numba, loky (joblib), polars,
+/// rayon and R's pools (data.table, mclapply) plus the OpenMP hard limit.
+/// numba, numexpr and OpenMP treat the value as a hard maximum, so a method
+/// that asks for more threads than its budget is clipped or refused by the
+/// library; that is intended (the contract says "at most `threads` threads").
+pub(crate) const THREAD_CAP_VARS: &[&str] = &[
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "TF_NUM_INTRAOP_THREADS",
+    "TF_NUM_INTEROP_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "NUMEXPR_MAX_THREADS",
+    "NUMBA_NUM_THREADS",
+    "LOKY_MAX_CPU_COUNT",
+    "POLARS_MAX_THREADS",
+    "RAYON_NUM_THREADS",
+    "MC_CORES",
+    "R_DATATABLE_NUM_THREADS",
+    "OMP_THREAD_LIMIT",
+];
+
 /// Build the full bwrap argv: hardening prefix + prlimit tail + `/bin/bash -lc
 /// <cmd>`. `rootfs_dir` is the squashfuse mount dir (contains `usr/`).
 /// `progress_fifo_src` (when `Some`) binds a host FIFO at
@@ -187,18 +219,21 @@ pub(crate) fn build_bwrap_argv(
         "--setenv".into(),
         "TERM".into(),
         "dumb".into(),
-        // BLAS/LAPACK + OpenMP: one thread by default (a 64-core auto-detect
-        // regularly loses against RLIMIT_NPROC in a sandbox). Covers R + numpy.
-        "--setenv".into(),
-        "OPENBLAS_NUM_THREADS".into(),
-        "1".into(),
-        "--setenv".into(),
-        "OMP_NUM_THREADS".into(),
-        "1".into(),
-        "--setenv".into(),
-        "MKL_NUM_THREADS".into(),
-        "1".into(),
     ];
+
+    // Thread budget: every variable of THREAD_CAP_VARS is capped at ONE
+    // thread by default. These pools size themselves by the VISIBLE
+    // cores while the sandbox runs under prlimit --nproc=512 — on a
+    // many-core host that auto-detect regularly loses against
+    // RLIMIT_NPROC (TensorFlow aborts at fit: "pthread_create() failed").
+    // The default budget is `1`, so the n_cpu = 1 case and any non-stacked
+    // run are capped too; a stacked run raises each variable to its
+    // per-method n_cpu cap AFTER here (stack.rs, last-wins).
+    for var in THREAD_CAP_VARS {
+        argv.push("--setenv".into());
+        argv.push((*var).into());
+        argv.push("1".into());
+    }
 
     // Dotfile masks.
     let mask_src = mask_path.display().to_string();
@@ -473,11 +508,16 @@ impl SandboxSetup {
 /// `stack::build_stacked_bwrap_argv` and comes here — the ONE implementation of
 /// the spawn mechanics, so a hardening change can never reach only one argv
 /// path (INV-5 / TEST-02's no-second-copy proof).
+///
+/// `pin` is the CPU set (from [`super::cpu_pin`]) the child is pinned to; a
+/// `None` or empty slice installs no pin (best-effort: `pin_command` ignores
+/// the `sched_setaffinity` return, so a failed pin never stops a run).
 #[cfg(target_os = "linux")]
 pub(crate) fn spawn_argv_child(
     setup: &SandboxSetup,
     caps: &HardeningCapabilities,
     argv: Vec<String>,
+    pin: Option<&[usize]>,
 ) -> Result<tokio::process::Child, AppError> {
     let mut cmd = Command::new(&caps.bwrap_path);
     cmd.args(&argv);
@@ -485,6 +525,10 @@ pub(crate) fn spawn_argv_child(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
+
+    if let Some(cpus) = pin.filter(|c| !c.is_empty()) {
+        super::cpu_pin::pin_command(&mut cmd, cpus);
+    }
 
     if let Some(pipe) = setup.seccomp_pipe.as_ref() {
         let source_fd = pipe.read_fd();
@@ -716,6 +760,40 @@ mod tests {
             }
         }
         assert_eq!(found, ROOTFS_BIND_PATHS, "the rootfs paths the argv binds");
+    }
+
+    // THREAD_CAP_VARS must name every pool the per-run CPU budget caps: the
+    // original BLAS/LAPACK + OpenMP trio keeps its pin order at the head, then
+    // TensorFlow, numexpr, numba, loky (joblib), polars, rayon and R's pools
+    // follow. Removing ANY one of them fails this test — a pool that sizes
+    // itself by the VISIBLE cores is the 192-core "pthread_create() failed"
+    // abort, so a drop from the list is a regression, not a simplification.
+    #[test]
+    fn thread_cap_vars_covers_every_budgeted_pool() {
+        assert_eq!(THREAD_CAP_VARS[0], "OMP_NUM_THREADS", "original trio order pinned");
+        assert_eq!(THREAD_CAP_VARS[1], "OPENBLAS_NUM_THREADS", "original trio order pinned");
+        assert_eq!(THREAD_CAP_VARS[2], "MKL_NUM_THREADS", "original trio order pinned");
+        for (var, pool) in [
+            ("OMP_NUM_THREADS", "OpenMP"),
+            ("OPENBLAS_NUM_THREADS", "OpenBLAS"),
+            ("MKL_NUM_THREADS", "MKL"),
+            ("TF_NUM_INTRAOP_THREADS", "TensorFlow intra-op pool"),
+            ("TF_NUM_INTEROP_THREADS", "TensorFlow inter-op pool"),
+            ("NUMEXPR_NUM_THREADS", "numexpr"),
+            ("NUMEXPR_MAX_THREADS", "numexpr cap"),
+            ("NUMBA_NUM_THREADS", "numba"),
+            ("LOKY_MAX_CPU_COUNT", "loky (joblib)"),
+            ("POLARS_MAX_THREADS", "polars"),
+            ("RAYON_NUM_THREADS", "rayon"),
+            ("MC_CORES", "R mclapply"),
+            ("R_DATATABLE_NUM_THREADS", "R data.table"),
+            ("OMP_THREAD_LIMIT", "OpenMP hard limit"),
+        ] {
+            assert!(
+                THREAD_CAP_VARS.contains(&var),
+                "THREAD_CAP_VARS must name {var} ({pool}): the CPU budget must cap this pool"
+            );
+        }
     }
 
     #[test]

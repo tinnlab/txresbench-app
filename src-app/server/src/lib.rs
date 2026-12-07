@@ -46,6 +46,7 @@ pub struct BootParts {
 async fn build_app(
     config: &ServerConfig,
     demo: &config::DemoConfig,
+    runs: &config::RunsConfig,
     lock: Option<&modules::local_api_lock::LocalApiLock>,
 ) -> Result<(axum::Router, Arc<SqlitePool>, Arc<JwtService>), BoxErr> {
     // Demo mode is a runtime setting of THIS process: install the resolved
@@ -70,6 +71,11 @@ async fn build_app(
         demo,
         bundle,
     ));
+    // bug-run-request-size: the run create + marker-ranking body cap (the
+    // app-owned `runs:` block) is installed BEFORE module init — the
+    // execution_engine module reads it into its route state, exactly like the
+    // `demo:` state above (same explicit-config resolution by the entrypoints).
+    modules::execution_engine::install_runs_config(runs.clone());
 
     let pool = database::initialize_database(config).await?;
     let jwt = Arc::new(JwtService::try_new(config.jwt.clone())?);
@@ -344,6 +350,9 @@ pub async fn boot_in_background(config: ServerConfig, secret: String) -> Result<
     txresbench_framework::secrets::init_storage_key(config::resolve_storage_key(None));
     // Demo mode for the desktop entrypoint: env + config file only (no CLI).
     let demo = config::resolve_demo_config(false, None);
+    // The run create + marker-ranking body cap (the same discovery: the
+    // desktop serves its config wherever `ServerConfig::discover` finds it).
+    let runs = config::resolve_runs_config(None);
     let lock = modules::local_api_lock::LocalApiLock::new(
         secret,
         modules::local_api_lock::LockMode::Desktop,
@@ -355,7 +364,7 @@ pub async fn boot_in_background(config: ServerConfig, secret: String) -> Result<
     if !demo.enabled {
         modules::sandbox::wsl_setup::mark_desktop_app();
     }
-    let (app, pool, jwt) = build_app(&config, &demo, Some(&lock)).await?;
+    let (app, pool, jwt) = build_app(&config, &demo, &runs, Some(&lock)).await?;
     let listener = tokio::net::TcpListener::bind(config.server_address()).await?;
     let addr = listener.local_addr()?;
     // The real port, known only now: the lock's Host check and the MCP
@@ -386,6 +395,7 @@ pub async fn boot_in_background(config: ServerConfig, secret: String) -> Result<
 pub async fn serve_blocking(
     config: ServerConfig,
     demo: config::DemoConfig,
+    runs: config::RunsConfig,
     local_key: String,
 ) -> Result<(), BoxErr> {
     // Demo mode is a public web service with anonymous visitors by design (its
@@ -398,7 +408,7 @@ pub async fn serve_blocking(
             &config.server.api_prefix,
         )
     });
-    let (app, _pool, _jwt) = build_app(&config, &demo, lock.as_ref()).await?;
+    let (app, _pool, _jwt) = build_app(&config, &demo, &runs, lock.as_ref()).await?;
     let listener = tokio::net::TcpListener::bind(config.server_address()).await?;
     let addr = listener.local_addr()?;
     if let Some(lock) = &lock {

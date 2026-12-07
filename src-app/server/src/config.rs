@@ -143,6 +143,91 @@ impl Default for DemoConfig {
     }
 }
 
+/// The `runs:` wrapper deserialized from the config file (bug-run-request-size):
+/// the app-owned top-level key for the run create + marker-ranking request
+/// body cap — the SDK `ServerConfig` ignores extra top-level keys, so this is
+/// parsed HERE like the `secrets:`/`demo:` blocks (the third app-owned key).
+/// Absent ⇒ all defaults (256 MiB).
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RunsFileShape {
+    #[serde(default)]
+    runs: RunsConfig,
+}
+
+/// The app-side `runs:` config block (the run-request body limit). The limit
+/// is a "high enough to accept a validator-passing file, low enough to bound a
+/// hostile payload" ceiling — see `execution_engine::RUN_BODY_LIMIT_BYTES`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RunsConfig {
+    /// The request body cap for `POST /api/txr/runs` and
+    /// `POST /api/txr/runs/marker-ranking`, in bytes (both carry the parsed
+    /// tables — the plan's large case is ~11 MB). Default
+    /// [`crate::modules::execution_engine::RUN_BODY_LIMIT_BYTES`] (256 MiB).
+    pub max_body_bytes: u64,
+}
+
+impl Default for RunsConfig {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: crate::modules::execution_engine::RUN_BODY_LIMIT_BYTES as u64,
+        }
+    }
+}
+
+/// The smallest `runs.max_body_bytes` an operator may set (bug-run-request-size
+/// round 2): a body cap under 1 MiB would refuse EVERY validator-passing run —
+/// the smallest real run body is already ~1 MB — so such a value is an invalid
+/// configuration and the default stands instead.
+const MIN_RUNS_MAX_BODY_BYTES: u64 = 1024 * 1024;
+
+/// Resolve the app-side `runs:` block: the config file's `runs.max_body_bytes`
+/// (default 256 MiB). Same posture as [`resolve_demo_config`]: a missing /
+/// unreadable / malformed block is NON-fatal — the run-body cap is a runtime
+/// setting with a documented default, never a boot blocker. A value UNDER
+/// [`MIN_RUNS_MAX_BODY_BYTES`] is treated as invalid the same way: warn and
+/// use the default.
+pub fn resolve_runs_config(explicit_config: Option<&str>) -> RunsConfig {
+    read_runs_file(explicit_config)
+}
+
+/// Read the config file's `runs:` block (the `demo:`/[`resolve_storage_key`]
+/// read posture: non-fatal defaults on any failure).
+fn read_runs_file(explicit_config: Option<&str>) -> RunsConfig {
+    let path = match explicit_config.map(std::path::PathBuf::from) {
+        Some(p) => Some(p),
+        None => ServerConfig::discover(),
+    };
+    let Some(path) = path else {
+        return RunsConfig::default();
+    };
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return RunsConfig::default();
+    };
+    match serde_norway::from_str::<RunsFileShape>(&content) {
+        Ok(shape) => {
+            let cfg = shape.runs;
+            if cfg.max_body_bytes < MIN_RUNS_MAX_BODY_BYTES {
+                tracing::warn!(
+                    max_body_bytes = cfg.max_body_bytes,
+                    "`runs.max_body_bytes` is under 1 MiB (every run would answer 413); \
+                     running with the run-body default"
+                );
+                RunsConfig::default()
+            } else {
+                cfg
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "failed to parse `runs:` from config; running with the run-body defaults"
+            );
+            RunsConfig::default()
+        }
+    }
+}
+
 /// Resolve the effective demo config: CLI flag > `TXR_DEMO` env > config-file
 /// `demo:` block > defaults. The CLI/env legs are the ENABLE switch only (as
 /// the plan specifies); the tunable values come from the file, so a
@@ -691,5 +776,105 @@ mod local_api_key_tests {
     fn no_block_or_a_bad_block_means_no_key() {
         assert_eq!(read("server:\n  port: 1\n"), None);
         assert_eq!(read("local_api: [1, 2]\n"), None);
+    }
+}
+
+/// bug-run-request-size — the `runs:` config surface: the 256 MiB default when
+/// the block is absent, the parse of a tuned block (the test seam the run-body
+/// integration tests lower the limit through), and the non-fatal fallback.
+#[cfg(test)]
+mod runs_config_tests {
+    use super::*;
+
+    const STRONG_SECRET: &str = "0123456789abcdef0123456789abcdef-strong";
+
+    fn write_tmp(contents: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("txr-runs-cfg-{}.yaml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn remove_tmp(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn absent_runs_block_is_the_256_mib_default() {
+        let f = write_tmp(&format!(
+            "jwt:\n  secret: '{STRONG_SECRET}'\n  issuer: app\n  audience: app-api\n",
+        ));
+        let cfg = resolve_runs_config(f.to_str());
+        remove_tmp(&f);
+        assert_eq!(
+            cfg.max_body_bytes,
+            crate::modules::execution_engine::RUN_BODY_LIMIT_BYTES as u64
+        );
+        assert_eq!(cfg.max_body_bytes, 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tuned_runs_block_parses_max_body_bytes() {
+        let f = write_tmp(&format!(
+            "jwt:\n  secret: '{STRONG_SECRET}'\nruns:\n  max_body_bytes: 1048576\n",
+        ));
+        let cfg = resolve_runs_config(f.to_str());
+        remove_tmp(&f);
+        assert_eq!(cfg.max_body_bytes, 1024 * 1024);
+    }
+
+    #[test]
+    fn malformed_runs_block_falls_back_to_the_default() {
+        let f = write_tmp("runs:\n  max_body_bytes: [not a number\n");
+        let cfg = resolve_runs_config(f.to_str());
+        remove_tmp(&f);
+        assert_eq!(
+            cfg.max_body_bytes,
+            crate::modules::execution_engine::RUN_BODY_LIMIT_BYTES as u64
+        );
+    }
+
+    #[test]
+    fn explicit_path_is_used_when_given() {
+        // A tuned limit at an EXPLICIT path must win (the harness spawns the
+        // server with `--config-file`, so the test seam is the explicit path).
+        let f = write_tmp(
+            "runs:\n  max_body_bytes: 2097152\njwt:\n  secret: 'x'\n",
+        );
+        let cfg = resolve_runs_config(f.to_str());
+        remove_tmp(&f);
+        assert_eq!(cfg.max_body_bytes, 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_value_under_one_mib_is_invalid_and_uses_the_default() {
+        // `0` (or any other value under 1 MiB) would make EVERY run answer the
+        // 413: the smallest real run body is already ~1 MB, so such a cap is an
+        // invalid configuration — warn and keep the 256 MiB default.
+        for bad in ["0", "1", "512"] {
+            let f = write_tmp(&format!(
+                "jwt:\n  secret: '{}'\nruns:\n  max_body_bytes: {}\n",
+                STRONG_SECRET, bad
+            ));
+            let cfg = resolve_runs_config(f.to_str());
+            remove_tmp(&f);
+            assert_eq!(
+                cfg.max_body_bytes,
+                crate::modules::execution_engine::RUN_BODY_LIMIT_BYTES as u64,
+                "max_body_bytes: {bad} must fall back to the default"
+            );
+        }
+    }
+
+    #[test]
+    fn exactly_one_mib_is_a_valid_lowered_limit() {
+        // The integration suite's test seam lowers the limit to exactly 1 MiB:
+        // the boundary is VALID (only a value UNDER it is invalid).
+        let f = write_tmp(&format!(
+            "jwt:\n  secret: '{}'\nruns:\n  max_body_bytes: 1048576\n",
+            STRONG_SECRET
+        ));
+        let cfg = resolve_runs_config(f.to_str());
+        remove_tmp(&f);
+        assert_eq!(cfg.max_body_bytes, 1024 * 1024);
     }
 }
