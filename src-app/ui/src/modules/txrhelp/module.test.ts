@@ -374,7 +374,22 @@ describe('txrhelp module (TEST-HELP-4)', () => {
           // permanent — the OpenAPI description (localsession/mod.rs) and the
           // renewal integration test (tests/auth/mod.rs) move with the item.
           p !== 'src-app/server/src/modules/localsession/mod.rs' &&
-          p !== 'src-app/server/tests/auth/mod.rs',
+          p !== 'src-app/server/tests/auth/mod.rs' &&
+          // bug-run-request-size (its DRIFT-1): the run create + marker-ranking
+          // request body limit — the app-owned `runs.max_body_bytes` config
+          // surface (config.rs), the boot threading of the resolved value
+          // (lib.rs / main.rs), the integration suite that proves the 413
+          // over a real socket (tests/execution_engine/body_limit_test.rs),
+          // the execution_engine test-node pin (tests/execution_engine/mod.rs)
+          // and the promoted `http-body-util` edge (Cargo.toml): `BodyJson`
+          // downcasts the wire-level length-limit failure to
+          // `LengthLimitError`.
+          p !== 'src-app/server/Cargo.toml' &&
+          p !== 'src-app/server/src/config.rs' &&
+          p !== 'src-app/server/src/lib.rs' &&
+          p !== 'src-app/server/src/main.rs' &&
+          p !== 'src-app/server/tests/execution_engine/body_limit_test.rs' &&
+          p !== 'src-app/server/tests/execution_engine/mod.rs',
       ),
     ).toEqual([])
     // app-shell ITEM-1 (its DRIFT-1): the desktop window's minimum size — the one

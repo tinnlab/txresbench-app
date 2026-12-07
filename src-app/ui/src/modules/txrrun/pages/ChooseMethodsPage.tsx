@@ -72,7 +72,12 @@ import {
   type RunSettings,
 } from '../lib/settings'
 import { buildRunRequest } from '../lib/runRequest'
-import { eligibilityMarkerPlan, MARKER_CHANGE_IT, markerLineText } from '../lib/markerPlan'
+import {
+  eligibilityMarkerPlan,
+  MARKER_CHANGE_IT,
+  markerLineText,
+  shownMarkerKinds,
+} from '../lib/markerPlan'
 import { useMarkerRanking } from '../data/useMarkerRanking'
 import {
   buildCovariates,
@@ -897,16 +902,29 @@ export function ChooseMethodsPage() {
   // The step-4 marker line (single-marker-choice round 2): the ranking's
   // sentence for the choice, the route's no-ranking message, or the waiting
   // line — only when a SHOWN method has no fixed list (the list itself does
-  // not wait for the ranking). The demo keeps its recorded setup: no line.
+  // not wait for the ranking; `markerLineText`'s own early return). The demo
+  // keeps its recorded setup: no line.
+  // The ranking CALL's own failure shows ONLY for the named 413
+  // `RUN_TOO_LARGE` (the parsed tables over `runs.max_body_bytes` — the
+  // server's message, never the old "the request body could not be read"
+  // text) AND only when a shown method needs a ranking: the line is about
+  // the methods the plan affects, so every other failure keeps main's
+  // behaviour (no line, the method list keeps today's verdicts).
+  const shownKinds = shownMarkerKinds(cards)
   const markerLine = isDemo
     ? null
-    : markerLineText(
-        singleMarkerChoice,
-        ranking.response,
-        ranking.loading,
-        cards,
-        SETTING_ENDPOINT_WORD[settings.endpoint].toLowerCase(),
-      )
+    : ranking.error !== null &&
+      ranking.errorStatus === 413 &&
+      ranking.errorCode === 'RUN_TOO_LARGE' &&
+      (shownKinds.single || shownKinds.many)
+      ? { text: ranking.error, changeable: false }
+      : markerLineText(
+          singleMarkerChoice,
+          ranking.response,
+          ranking.loading,
+          cards,
+          SETTING_ENDPOINT_WORD[settings.endpoint].toLowerCase(),
+        )
   // "Change it in step 3" runs the SAME registered step-navigation action as
   // the step's Back (`flow.back`; no new route).
   const changeMarkerInStep3 = useCallback((): void => {

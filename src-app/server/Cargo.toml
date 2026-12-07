@@ -137,6 +137,13 @@ tower_governor = "0.7"
 # `http-body`/`http-body-util` on top — both already in the tree — so the
 # lockfile gains only this crate's dependency edges.
 tower-http = { version = "0.6", features = ["limit"] }
+# bug-run-request-size round 2: `BodyJson` detects the wire-level length-limit
+# failure (the demo `RequestBodyLimitLayer`'s `http_body_util::Limited`) by
+# downcasting to `http_body_util::LengthLimitError` — the same type axum's own
+# body-limit detection names. Already in the lockfile (axum/tower-http
+# transitive; the crate's own dev-dep entry predates it): the LIB can now
+# name the type, no new package, `Cargo.lock` unchanged.
+http-body-util = "0.1"
 
 # NOTE (artifact-model ITEM-12 / ITEM-20): `arrow` + `arrow-ipc` are GONE. They
 # existed for the Selection→Arrow serve wire (`workstore::serve_core`) and for the
@@ -285,7 +292,6 @@ zip = { version = "6", default-features = false }
 # PRESENCE is asserted against a real axum service rather than against source text.
 # Both are already in the lockfile as transitive axum deps.
 tower = { version = "0.5", features = ["util"] }
-http-body-util = "0.1"
 # The method list tests sign lists with the committed FIXTURE test key exactly as
 # `minisign -S` does (`src/modules/method_list/test_sign.rs`), so the runtime and the
 # loopback integration tests verify real signatures without committing a signed copy of

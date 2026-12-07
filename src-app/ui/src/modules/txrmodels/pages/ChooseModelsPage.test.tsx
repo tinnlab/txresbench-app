@@ -1142,6 +1142,33 @@ describe('ChooseModelsPage — the merged list (TEST-MOD-33)', () => {
     expect(screen.getByTestId('route-location').textContent).toBe('/analysis/run-1/running')
   })
 
+  it('a 413 RUN_TOO_LARGE shows the server run-too-large message on the run error line', async () => {
+    api.createRun.mockRejectedValue({
+      status: 413,
+      error_code: 'RUN_TOO_LARGE',
+      message:
+        'The run is too large to start: its tables are over 256 MB. Remove patients or markers you do not need, or split the file.',
+    })
+    renderPage()
+    await settle(0)
+    await selectRow('ps:lc-1')
+    await selectRow('sm-1')
+    expect(screen.queryByTestId('txr-list-blocked-reason')).toBeNull()
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('txr-list-run'))
+      await Promise.resolve()
+    })
+    await settle(0)
+    await settle(0)
+    // The run error line carries the SERVER's message — never the old
+    // "the request body could not be read" rejection.
+    expect(screen.getByTestId('txr-models-choose-run-error').textContent).toBe(
+      'The run is too large to start: its tables are over 256 MB. Remove patients or markers you do not need, or split the file.',
+    )
+    // The rejected run never navigates.
+    expect(screen.getByTestId('route-location').textContent).toBe('/choose-models')
+  })
+
   it('models.setSelection and models.setListFilters: applied with the token, refused as stale without', async () => {
     renderPage()
     await settle(0)

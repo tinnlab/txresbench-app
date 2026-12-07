@@ -41,6 +41,12 @@ export interface UseMarkerRankingResult {
   loading: boolean
   /** The fetch failure message (the route's own rejection, or the constant). */
   error: string | null
+  /** The HTTP status of the failed call (413 for RUN_TOO_LARGE); null when the
+   *  failure carried none (a malformed answer, a plain transport error). */
+  errorStatus: number | null
+  /** The transport's `error_code` of the failed call (`RUN_TOO_LARGE`); null
+   *  when the failure carried none. */
+  errorCode: string | null
   refetch: () => void
 }
 
@@ -66,11 +72,40 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : 'The markers could not be ranked.'
 }
 
+/** The framework transport attaches `status` + `error_code` to the rejected
+ *  `Error` (the server's `error` text rides the `message`) — extract them so
+ *  the page can tell the named 413 RUN_TOO_LARGE from every other failure. */
+function extractErrorStatus(err: unknown): number | null {
+  if (
+    err !== null &&
+    typeof err === 'object' &&
+    'status' in err &&
+    typeof (err as { status: unknown }).status === 'number'
+  ) {
+    return (err as { status: number }).status
+  }
+  return null
+}
+
+function extractErrorCode(err: unknown): string | null {
+  if (
+    err !== null &&
+    typeof err === 'object' &&
+    'error_code' in err &&
+    typeof (err as { error_code: unknown }).error_code === 'string'
+  ) {
+    return (err as { error_code: string }).error_code
+  }
+  return null
+}
+
 export function useMarkerRanking(request: MarkerRankingRequest | null): UseMarkerRankingResult {
   const key = useMemo(() => (request === null ? null : requestKey(request)), [request])
   const [response, setResponse] = useState<MarkerRankingResponse | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [errorStatusState, setErrorStatus] = useState<number | null>(null)
+  const [errorCodeState, setErrorCode] = useState<string | null>(null)
   const [refresh, setRefresh] = useState(0)
   const epoch = useRef(0)
 
@@ -82,6 +117,8 @@ export function useMarkerRanking(request: MarkerRankingRequest | null): UseMarke
     setResponse(null)
     setLoading(true)
     setError(null)
+    setErrorStatus(null)
+    setErrorCode(null)
     const timer = setTimeout(() => {
       // The call runs inside a promise tick: a missing/broken client method
       // (the page tests mock only the routes they use) rejects like a fetch
@@ -105,6 +142,8 @@ export function useMarkerRanking(request: MarkerRankingRequest | null): UseMarke
         .catch((err: unknown) => {
           if (epoch.current !== requestEpoch) return
           setError(errorMessage(err))
+          setErrorStatus(extractErrorStatus(err))
+          setErrorCode(extractErrorCode(err))
           setLoading(false)
         })
     }, MARKER_RANKING_DEBOUNCE_MS)
@@ -120,5 +159,5 @@ export function useMarkerRanking(request: MarkerRankingRequest | null): UseMarke
     setRefresh(count => count + 1)
   }
 
-  return { response, loading, error, refetch }
+  return { response, loading, error, errorStatus: errorStatusState, errorCode: errorCodeState, refetch }
 }
