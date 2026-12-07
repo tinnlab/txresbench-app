@@ -339,6 +339,14 @@ describe('txrhistory module (TEST-HIST-1)', () => {
           p !== 'src-app/server/src/modules/method_catalogue/estimate.rs' &&
           p !== 'src-app/server/src/modules/method_catalogue/routes.rs' &&
           p !== 'src-app/server/src/modules/execution_engine/orchestrator.rs' &&
+          // bug-download-messages (its DRIFT-1): the env-download message
+          // fixes — the plain reason details + base-progress poll + the app
+          // log lines + percent clamp (orchestrator.rs above, envimage.rs,
+          // method_env.rs) and the reason sanitiser's plain-at-source test
+          // (err_sanitiser.rs).
+          p !== 'src-app/server/src/modules/execution_engine/envimage.rs' &&
+          p !== 'src-app/server/src/modules/sandbox/method_env.rs' &&
+          p !== 'src-app/server/src/modules/err_sanitiser.rs' &&
           p !== 'src-app/server/src/modules/model_store/types.rs' &&
           p !== 'src-app/server/src/modules/pretrained_catalogue/types.rs' &&
           // fix/wsl-methods-cannot-run (its DRIFT-1): sandbox/config.rs gains

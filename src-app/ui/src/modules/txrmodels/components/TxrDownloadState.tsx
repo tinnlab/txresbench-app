@@ -65,14 +65,30 @@ function progressPct(entry: TxrModelDownloadState): number | null {
   return Math.min(100, Math.round((done / total) * 100))
 }
 
-/** The download's bytes line: "12.3 MB of 45.0 MB", or the bytes alone
- *  when the total is not yet known (the F-row precedent). */
+/** The download's bytes line: "12.3 MB of 45.0 MB". The bytes alone when
+ *  the total is not yet known, is 0, rounds to 0 MB or the bytes are over it
+ *  (bug-download-messages 4 + audit 7 — never "N of 0 MB", never an
+ *  over-100 "N of M MB"; the F-row precedent), and the empty string when
+ *  nothing has downloaded and there is no real total (no line at all — the
+ *  widget shows just "downloading"). */
 function bytesLine(entry: TxrModelDownloadState): string {
-  const done = formatBytes(entry.status?.bytes_downloaded ?? 0)
+  const doneBytes = entry.status?.bytes_downloaded ?? 0
   const total = entry.status?.bytes_total
-  if (total === undefined || total === null) return done
-  return `${done} of ${formatBytes(total)}`
+  const totalKnown =
+    total !== undefined &&
+    total !== null &&
+    total > 0 &&
+    Math.round(total / MB) > 0 &&
+    doneBytes <= total
+  if (doneBytes === 0 && !totalKnown) return ''
+  const done = formatBytes(doneBytes)
+  if (!totalKnown) return done
+  return `${done} of ${formatBytes(total as number)}`
 }
+
+/** One megabyte (the total's meaningfulness rule: below 1 MB it is not a
+ *  real denominator — the bytes line reads the bytes alone). */
+const MB = 1024 * 1024
 
 export interface TxrDownloadStateProps {
   /** The catalogue card id — the widget's test-id key (`txr-models-download-<id>`). */
@@ -97,11 +113,12 @@ export function TxrDownloadState({ id, label, entry, retrying, onRetry }: TxrDow
     // `state` derives from `entry?.status` — a `downloading` branch implies
     // the entry exists; the type-safe read is the narrowed object.
     const download = entry as TxrModelDownloadState
+    const bytes = bytesLine(download)
     return (
       <span data-testid={`txr-models-download-${id}`} style={LINE}>
         <Spinner label={`Downloading ${label}`} />
         <span data-testid={`txr-models-download-${id}-bytes`}>
-          downloading · {bytesLine(download)}
+          {bytes === '' ? 'downloading' : `downloading · ${bytes}`}
         </span>
         <span
           data-testid={`txr-models-download-${id}-pct`}

@@ -35,6 +35,12 @@ pub struct PlanEnv {
     pub base: EnvRef,
     /// `base-py` | `base-r` (the env id the base is kept under).
     pub base_id: String,
+    /// The base's byte size when the method list names it
+    /// (`bases[].size_bytes`); `None` for the legacy construction (a list
+    /// without `bases`) or a base fetched by its own file address. The base
+    /// phase's denominator (bug-download-messages 2); an unknown size reads
+    /// "N MB" only.
+    pub base_size: Option<u64>,
     /// The layer's byte size; `None` for a file the list does not name.
     pub layer_size: Option<u64>,
     /// What the method row records: the two file hashes, and the version,
@@ -70,6 +76,7 @@ impl PlanEnv {
                 base_tag: base_ref.tag.clone(),
             },
             base_id: base_env_id(entry),
+            base_size: base.map(|b| b.size_bytes),
             layer_size: Some(entry.size_bytes),
             layer,
             base: base_ref,
@@ -226,12 +233,17 @@ pub fn resolve_recorded(
     let base_id = language.base_id();
     let base_rec = rec.base_digest.as_str();
     let same_base = |e: &&ManifestEntry| e.arch == host && e.language == language;
+    // The ref plus the base's byte size when the record the ref came from is
+    // known (the base phase's denominator — bug-download-messages 2).
     let from_entry = list
         .envs
         .iter()
         .filter(same_base)
         .find(|e| base_pin(e, list.base_for_entry(e)) == base_rec)
-        .map(|e| base_env_ref(e, list.base_for_entry(e)));
+        .map(|e| {
+            let r = base_env_ref(e, list.base_for_entry(e));
+            (r, list.base_for_entry(e).map(|b| b.size_bytes))
+        });
     // A pretrained record names the Docker image the base was packed from
     // (`sha256:`-prefixed): an entry paired with that image gives its base.
     let from_image = || {
@@ -239,7 +251,10 @@ pub fn resolve_recorded(
             .iter()
             .filter(same_base)
             .find(|e| e.base_digest == base_rec)
-            .map(|e| base_env_ref(e, list.base_for_entry(e)))
+            .map(|e| {
+                let r = base_env_ref(e, list.base_for_entry(e));
+                (r, list.base_for_entry(e).map(|b| b.size_bytes))
+            })
     };
     let base_records = || {
         list.bases
@@ -247,29 +262,37 @@ pub fn resolve_recorded(
             .flatten()
             .filter(move |b| b.arch == host && b.base_id == base_id)
     };
-    let record_ref = |b: &BaseArtifact| EnvRef {
-        env_id: base_id.to_string(),
-        oci_ref: b.oci_ref.clone(),
-        digest: b.squashfs_sha256.clone(),
-        tag: Some(b.tag.clone()),
+    let record_ref = |b: &BaseArtifact| {
+        (
+            EnvRef {
+                env_id: base_id.to_string(),
+                oci_ref: b.oci_ref.clone(),
+                digest: b.squashfs_sha256.clone(),
+                tag: Some(b.tag.clone()),
+            },
+            Some(b.size_bytes),
+        )
     };
-    let base = if let Some(r) = from_entry {
-        r
+    let (base, base_size) = if let Some((r, s)) = from_entry {
+        (r, s)
     } else if let Some(b) = base_records().find(|b| b.squashfs_sha256 == base_rec) {
         record_ref(b)
-    } else if let Some(r) = from_image() {
-        r
+    } else if let Some((r, s)) = from_image() {
+        (r, s)
     } else if let Some(b) = base_records().find(|b| b.source_digest == base_rec) {
         // The same Docker image, through a base record when no entry of the
         // language is listed for this computer.
         record_ref(b)
     } else if is_sha256_hex(base_rec) {
-        EnvRef {
-            env_id: base_id.to_string(),
-            oci_ref: format!("{TXR_BASE_REGISTRY_PREFIX}@sha256:{base_rec}"),
-            digest: base_rec.to_string(),
-            tag: None,
-        }
+        (
+            EnvRef {
+                env_id: base_id.to_string(),
+                oci_ref: format!("{TXR_BASE_REGISTRY_PREFIX}@sha256:{base_rec}"),
+                digest: base_rec.to_string(),
+                tag: None,
+            },
+            None,
+        )
     } else {
         return Err(RecordRefusal::Unreadable(format!(
             "its base {base_rec:?} is neither a file hash nor a base this app knows"
@@ -287,6 +310,7 @@ pub fn resolve_recorded(
             base_tag,
         },
         base_id: base_id.to_string(),
+        base_size,
         layer_size,
         layer,
         base,
@@ -425,6 +449,7 @@ mod tests {
         assert_eq!(env.base.digest, PY_FILE);
         assert_eq!(env.base.tag.as_deref(), Some(format!("base-py-2.0-amd64-{}", &PY_FILE[..12]).as_str()));
         assert_eq!(env.base_id, "base-py");
+        assert_eq!(env.base_size, Some(115_597_312), "the base record's size_bytes is the denominator");
         // The record keeps what the saved model knew.
         assert_eq!(env.image.layer_digest, LAYER_V1);
         assert_eq!(env.image.method_version.as_deref(), Some("1.0.0"));
@@ -444,6 +469,7 @@ mod tests {
         assert_eq!(env.layer.tag.as_deref(), Some(tag.as_str()), "the list's tag ref");
         assert_eq!(env.layer.digest, LAYER_V2);
         assert_eq!(env.layer_size, Some(9_000_000));
+        assert_eq!(env.base_size, Some(115_597_312), "the base record's size_bytes");
         assert_eq!(env.image.method_version.as_deref(), Some("2.0.0"), "the entry's version");
         assert_eq!(env.image.layer_tag.as_deref(), Some(tag.as_str()));
         assert!(
@@ -481,6 +507,7 @@ mod tests {
             format!("ghcr.io/tinnlab/txresbench-env@sha256:{PY_FILE_OLD}"),
             "the old base file, fetched by its sha256"
         );
+        assert_eq!(env.base_size, None, "a file address the list does not name has no size");
         assert_eq!(env.base.env_id, "base-py");
         assert_eq!(env.image.method_version, None);
         assert_eq!(env.image.layer_tag, None);
@@ -592,6 +619,7 @@ mod tests {
         assert_eq!(env.image.layer_tag, env.layer.tag);
         assert_eq!(env.image.base_tag, env.base.tag);
         assert_eq!(env.layer_size, Some(9_000_000));
+        assert_eq!(env.base_size, Some(115_597_312), "the list names the base's size");
         assert_eq!(env.source, PlanEnvSource::List { sequence: 7 });
         assert_eq!(env.describe(), "2.0.1");
     }

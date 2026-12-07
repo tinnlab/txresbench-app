@@ -355,6 +355,12 @@ describe('txrrun module (TEST-RUN-01)', () => {
           p !== 'src-app/server/src/modules/method_catalogue/mod.rs' &&
           p !== 'src-app/server/src/modules/method_catalogue/calibration.rs' &&
           p !== 'src-app/server/src/modules/execution_engine/orchestrator.rs' &&
+          // bug-download-messages (its DRIFT-1): the env-download message
+          // fixes — the app log lines + percent clamp in method_env.rs and
+          // the reason sanitiser's plain-at-source test (err_sanitiser.rs;
+          // envimage.rs and orchestrator.rs are pinned above).
+          p !== 'src-app/server/src/modules/sandbox/method_env.rs' &&
+          p !== 'src-app/server/src/modules/err_sanitiser.rs' &&
           p !== 'src-app/server/src/modules/execution_engine/repository.rs' &&
           p !==
             'src-app/server/src/modules/execution_engine/migrations/202610260011_txr_timing_samples.sql' &&
