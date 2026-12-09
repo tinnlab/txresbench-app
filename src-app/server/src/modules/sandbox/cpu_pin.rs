@@ -36,6 +36,7 @@ pub fn pin_cpus_for(slots: &[u32], allowed: &[usize]) -> Vec<usize> {
 /// allowed CPU (the child inherits that mask anyway, so the `pre_exec` would
 /// change nothing). Otherwise `Some` of the sorted distinct CPUs
 /// [`pin_cpus_for`] resolves.
+#[cfg(target_os = "linux")]
 pub(crate) fn pin_for_run(slots: &[u32], allowed: &[usize]) -> Option<Vec<usize>> {
     let pin = pin_cpus_for(slots, allowed);
     if pin.is_empty() || pin.len() == allowed.len() {
@@ -145,6 +146,7 @@ mod tests {
         assert!(pin_cpus_for(&[0, 1], &[]).is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn pin_for_run_decides_whether_and_what_to_pin() {
         // Slots [0, 1] over a 4-CPU allowed set pin to the first two CPUs only.
