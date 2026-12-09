@@ -223,6 +223,15 @@ export interface TxrMethodCard {
     reasonLines: string[]
     reasonFix: string
     disabled: boolean
+    /** The verdict's FULL structured reasons (code + params, provider
+     *  order) — the step-4 single-marker group facts read them
+     *  (marker-choice-leave-out: a method whose FIRST reason is the
+     *  group's own (`MARKERS_LEFT_OUT`) can still carry a real cause
+     *  beside it, and a `MARKER_COUNT_UNMET`'s params decide whether it
+     *  is the group's own cause — the first code alone would miss both).
+     *  Set by the adapter for every verdict; absent only on the defensive
+     *  fallback card and hand-built test fixtures (read `reasonCode` there). */
+    reasons?: ReadonlyArray<{ code: string; params?: unknown }>
   }
 }
 

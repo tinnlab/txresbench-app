@@ -170,7 +170,7 @@ defineAction({
   mutating: true,
   group: 'Analysis',
   description:
-    "Set how the methods that pick their markers from your file choose them (the study step's group): 'ranked' uses the markers that best separate the outcome (the default), 'chosen' uses the marker you name first (the others follow the ranking), 'leave_out' leaves those methods out. A chosen marker must be one of your file's main markers; a marker the file does not have is refused.",
+    "Set how the methods that pick their markers from your file choose them (the study step's group): 'ranked' uses the markers that best separate the outcome (the default), 'chosen' uses the marker you name first (the others follow the ranking), 'leave_out' leaves out only the methods that take fewer markers than your file has. A chosen marker must be one of your file's main markers; a marker the file does not have is refused.",
   aliases: ['set the marker choice', 'marker setting'],
   keywords: ['markers', 'single marker', 'leave out'],
   params: z.object({

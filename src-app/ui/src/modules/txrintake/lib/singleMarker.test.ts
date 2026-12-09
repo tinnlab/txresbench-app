@@ -10,7 +10,13 @@ import type {
   MethodEligibility,
   MethodSummary,
 } from '@/api-client/types'
-import { markerOptionsOf, singleMarkerFacts, singleMarkerQuestion } from './singleMarker'
+import { isNoFixedList } from '@/modules/txrlist/lib/markerPlan'
+import {
+  markerOptionsOf,
+  singleMarkerFacts,
+  singleMarkerQuestion,
+  type SingleMarkerMethodFacts,
+} from './singleMarker'
 
 function marker(key: string, over: Partial<InventoryMarker> = {}): InventoryMarker {
   return {
@@ -91,6 +97,16 @@ function mapOf(methods: MethodEligibility[]): Map<string, MethodEligibility> {
   return new Map(methods.map(m => [m.id, m]))
 }
 
+/** The question's minimal method facts (the catalogue summary's facts). */
+function factsOf(method: MethodSummary): SingleMarkerMethodFacts {
+  return {
+    id: method.id,
+    kind: method.markers.kind,
+    count: method.markers.count,
+    noFixedList: isNoFixedList(method),
+  }
+}
+
 describe('markerOptionsOf', () => {
   it('lists the file main markers with their value counts; companions are never candidates', () => {
     const inv = inventory([
@@ -111,21 +127,21 @@ describe('singleMarkerFacts', () => {
     const inv = inventory([marker('M1'), marker('M2')])
     const single = method('one', 'single')
     // File in, one fitting no-list single, two main markers: visible.
-    expect(singleMarkerFacts(inv, [single], mapOf([verdict('one')]))).toMatchObject({
+    expect(singleMarkerFacts(inv, [factsOf(single)], mapOf([verdict('one')]))).toMatchObject({
       visible: true,
       n: 1,
       k: 2,
     })
     // No file: hidden.
-    expect(singleMarkerFacts(null, [single], mapOf([verdict('one')]))).toMatchObject({
+    expect(singleMarkerFacts(null, [factsOf(single)], mapOf([verdict('one')]))).toMatchObject({
       visible: false,
     })
     // One main marker only: hidden.
     expect(
-      singleMarkerFacts(inventory([marker('M1')]), [single], mapOf([verdict('one')])),
+      singleMarkerFacts(inventory([marker('M1')]), [factsOf(single)], mapOf([verdict('one')])),
     ).toMatchObject({ visible: false })
     // No fitting method: hidden (the answer excludes it).
-    expect(singleMarkerFacts(inv, [single], mapOf([verdict('one', 'DISEASE_NOT_MATCHED')]))).toMatchObject({
+    expect(singleMarkerFacts(inv, [factsOf(single)], mapOf([verdict('one', 'DISEASE_NOT_MATCHED')]))).toMatchObject({
       visible: false,
       n: 0,
     })
@@ -135,7 +151,7 @@ describe('singleMarkerFacts', () => {
       status: 'cannot_run',
       reasons: [{ code: 'ENV_IMAGE_MISSING' }],
     }
-    expect(singleMarkerFacts(inv, [single], mapOf([envOnly]))).toMatchObject({ visible: true, n: 1 })
+    expect(singleMarkerFacts(inv, [factsOf(single)], mapOf([envOnly]))).toMatchObject({ visible: true, n: 1 })
     // A fixed-list single and any/panel no-list methods are NOT the group's n.
     const fixed = method('fixed', 'single', 1, {
       list_source: 'x',
@@ -144,7 +160,7 @@ describe('singleMarkerFacts', () => {
       min_fraction: 0,
     })
     const anyNoList = method('any', 'any')
-    expect(singleMarkerFacts(inv, [fixed, anyNoList], mapOf([verdict('fixed'), verdict('any')]))).toMatchObject(
+    expect(singleMarkerFacts(inv, [factsOf(fixed), factsOf(anyNoList)], mapOf([verdict('fixed'), verdict('any')]))).toMatchObject(
       { visible: false, n: 0 },
     )
   })
@@ -153,11 +169,11 @@ describe('singleMarkerFacts', () => {
     const inv = inventory([marker('M1'), marker('M2'), marker('M3')])
     const facts = singleMarkerFacts(
       inv,
-      [method('s', 'single'), method('m', 'multi', 2)],
+      [factsOf(method('s', 'single')), factsOf(method('m', 'multi', 2))],
       mapOf([verdict('s'), verdict('m')]),
     )
     expect(facts).toMatchObject({ n: 2 })
-    expect(singleMarkerFacts(inv, [method('m', 'multi', 2)], mapOf([verdict('m')]))).toMatchObject({
+    expect(singleMarkerFacts(inv, [factsOf(method('m', 'multi', 2))], mapOf([verdict('m')]))).toMatchObject({
       n: 1,
     })
   })
@@ -168,10 +184,10 @@ describe('singleMarkerFacts', () => {
     const two = method('two', 'multi', 2)
     // Single and multi 2 take fewer than the file's 3 markers → counted.
     expect(
-      singleMarkerFacts(inv, [single, two], mapOf([verdict('s'), verdict('two')])),
+      singleMarkerFacts(inv, [factsOf(single), factsOf(two)], mapOf([verdict('s'), verdict('two')])),
     ).toMatchObject({ visible: true, n: 2, k: 3 })
     // multi 3 takes exactly the file's count: it fits, but needs no choice.
-    expect(singleMarkerFacts(inv, [method('three', 'multi', 3)], mapOf([verdict('three')]))).toMatchObject({
+    expect(singleMarkerFacts(inv, [factsOf(method('three', 'multi', 3))], mapOf([verdict('three')]))).toMatchObject({
       visible: false,
       n: 0,
     })
@@ -179,7 +195,7 @@ describe('singleMarkerFacts', () => {
     expect(
       singleMarkerFacts(
         inventory([marker('M1'), marker('M2')]),
-        [two],
+        [factsOf(two)],
         mapOf([verdict('two')]),
       ),
     ).toMatchObject({ visible: false, n: 0 })
@@ -196,29 +212,128 @@ describe('singleMarkerFacts', () => {
         },
       ],
     }
-    expect(singleMarkerFacts(inv, [method('five', 'multi', 5)], mapOf([five]))).toMatchObject({
+    expect(singleMarkerFacts(inv, [factsOf(method('five', 'multi', 5))], mapOf([five]))).toMatchObject({
       visible: false,
       n: 0,
     })
   })
+
+  it('marker-choice-leave-out: the group never depends on its own answer — same n and visible under ranked / chosen / leave_out verdicts', () => {
+    const inv = inventory([marker('M1'), marker('M2'), marker('M3')])
+    const single = factsOf(method('s', 'single'))
+    // ranked and chosen give the method no refusal; leave_out gives the
+    // question's own refusal — all three still count (n and visible are the
+    // same under every option for the same file and answers).
+    expect(
+      singleMarkerFacts(inv, [single], new Map([['s', { reasons: [] }]])),
+    ).toMatchObject({ visible: true, n: 1 })
+    expect(
+      singleMarkerFacts(
+        inv,
+        [single],
+        new Map([['s', { reasons: [{ code: 'MARKERS_LEFT_OUT' }] }]]),
+      ),
+    ).toMatchObject({ visible: true, n: 1 })
+    // The plan's ranking error and a chosen marker the file lacks are the
+    // group's own reasons too.
+    expect(
+      singleMarkerFacts(
+        inv,
+        [single],
+        new Map([['s', { reasons: [{ code: 'MARKER_RANKING_UNAVAILABLE' }] }]]),
+      ),
+    ).toMatchObject({ visible: true, n: 1 })
+    expect(
+      singleMarkerFacts(
+        inv,
+        [single],
+        new Map([['s', { reasons: [{ code: 'MARKER_NOT_IN_FILE' }] }]]),
+      ),
+    ).toMatchObject({ visible: true, n: 1 })
+    // A genuine answer cause still excludes the method from n.
+    expect(
+      singleMarkerFacts(
+        inv,
+        [single],
+        new Map([['s', { reasons: [{ code: 'DISEASE_NOT_MATCHED' }] }]]),
+      ),
+    ).toMatchObject({ visible: false, n: 0 })
+    // A machine-only verdict is not an answer cause (R2-1): it counts.
+    expect(
+      singleMarkerFacts(
+        inv,
+        [single],
+        new Map([['s', { reasons: [{ code: 'ENV_IMAGE_MISSING' }] }]]),
+      ),
+    ).toMatchObject({ visible: true, n: 1 })
+  })
+
+  it('marker-choice-leave-out: a plan-induced count-unmet on a file that gives enough still counts; a genuine needs-more never does', () => {
+    const inv = inventory([marker('M1'), marker('M2'), marker('M3')])
+    const multi2 = factsOf(method('m', 'multi', 2))
+    // A plan slice shorter than the count on a file that gives enough — the
+    // step-3 mode-only chosen block with no ranking facts used to plan just
+    // the chosen marker (file_markers 3 >= expected 2) before the server's
+    // step-3 chosen fix; a step-4 ranking offering fewer than k still can.
+    // Only the plan can do that for an in-question method, so it is the
+    // group's own reason and still counts.
+    expect(
+      singleMarkerFacts(
+        inv,
+        [multi2],
+        new Map([
+          [
+            'm',
+            {
+              reasons: [
+                { code: 'MARKER_COUNT_UNMET', params: { expected: 2, found: 1, file_markers: 3 } },
+              ],
+            },
+          ],
+        ]),
+      ),
+    ).toMatchObject({ visible: true, n: 1 })
+    // A genuine "needs MORE markers than the file has" is never the group's
+    // own (and the method is not in the question anyway): not counted.
+    const multi5 = factsOf(method('m5', 'multi', 5))
+    expect(
+      singleMarkerFacts(
+        inv,
+        [multi5],
+        new Map([
+          [
+            'm5',
+            {
+              reasons: [
+                {
+                  code: 'MARKER_COUNT_UNMET',
+                  params: { expected: 5, found: 3, file_markers: 3 },
+                },
+              ],
+            },
+          ],
+        ]),
+      ),
+    ).toMatchObject({ visible: false, n: 0 })
+  })
 })
 
 describe('singleMarkerQuestion', () => {
-  it('spells the n = 1 sentence with k = 3: the one method uses fewer', () => {
+  it('spells the n = 1 sentence with k = 3: the one method takes fewer', () => {
     expect(singleMarkerQuestion({ visible: true, n: 1, k: 3, markers: [] })).toBe(
-      'Your file has 3 markers, but 1 of the methods that fit uses fewer. Which markers should it use?',
+      'Your file has 3 markers, but 1 method takes fewer. Which markers should it use?',
     )
   })
 
   it('spells the n > 1 sentence for n = 3 with k = 3', () => {
     expect(singleMarkerQuestion({ visible: true, n: 3, k: 3, markers: [] })).toBe(
-      'Your file has 3 markers, but 3 of the methods that fit use fewer. Which markers should they use?',
+      'Your file has 3 markers, but 3 methods take fewer. Which markers should they use?',
     )
   })
 
   it('spells the n = 2 sentence with k = 3', () => {
     expect(singleMarkerQuestion({ visible: true, n: 2, k: 3, markers: [] })).toBe(
-      'Your file has 3 markers, but 2 of the methods that fit use fewer. Which markers should they use?',
+      'Your file has 3 markers, but 2 methods take fewer. Which markers should they use?',
     )
   })
 })

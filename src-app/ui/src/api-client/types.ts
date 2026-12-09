@@ -2388,6 +2388,13 @@ export interface PlanBlock {
   offered?: string[]
   /** The route result's offered markers (the ranking would give them). */
   top?: string[]
+  /**
+   * Where the block came from (marker-choice-leave-out): `'step3'` (the
+   * mode-only preview block — no ranking exists yet) or `'step4'` (the
+   * ranking route's answer, always evaluated through the shared slice rule,
+   * even with an empty `top`/`offered`). Absent = step 3.
+   */
+  source?: 'step3' | 'step4'
 }
 
 /**

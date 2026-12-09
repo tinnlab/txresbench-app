@@ -259,6 +259,7 @@ impl MarkerPlan {
                 top: Some(ranking.top.clone()),
                 offered: Some(ranking.offered.clone()),
                 error: None,
+                source: Some(PlanSource::Step4),
             },
             Err(e) => PlanBlock {
                 mode,
@@ -266,6 +267,7 @@ impl MarkerPlan {
                 top: None,
                 offered: None,
                 error: Some(e.wire(self.decision_day)),
+                source: Some(PlanSource::Step4),
             },
         }
     }
@@ -290,6 +292,9 @@ pub struct PlanBlock {
     /// The ranking error (code + message), when there is no ranking result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<PlanError>,
+    /// Where the block came from (see [`PlanSource`]); absent = step 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PlanSource>,
 }
 
 /// The [`PlanBlock`] mode (the wire spelling, snake_case).
@@ -299,6 +304,19 @@ pub enum PlanMode {
     Ranked,
     Chosen,
     LeaveOut,
+}
+
+/// Where a [`PlanBlock`] came from (marker-choice-leave-out audit fix): step 3
+/// only knows the choice (no ranking exists yet — its mode-only block means
+/// "the choice question's rule", the no-rank preview), while step 4 carries
+/// the ranking route's answer and is always evaluated through
+/// [`plan_markers`], even when its `top`/`offered` are empty. Absent on the
+/// wire = step 3 (the pre-audit shape, kept for compatibility).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanSource {
+    Step3,
+    Step4,
 }
 
 impl PlanBlock {
@@ -350,6 +368,26 @@ pub enum PlanRefusal {
     RankingUnavailable { code: String, message: String },
 }
 
+/// The ONE rule naming the methods the step-3 question asks about — no-list
+/// `single`/`multi` methods whose declared count (`single` = 1) is BELOW the
+/// file's main-marker count (companions excluded; the `n_file_mains` is the
+/// deduplicated non-companion main-marker count of the file). Exactly-k
+/// methods fit without a choice and an `any` method takes whatever the
+/// ranking gives, so they are never in the question.
+///
+/// THE SHARED DEFINITION: the UI's `singleMarkerFacts` in
+/// `src-app/ui/src/modules/txrintake/lib/singleMarker.ts` applies the same
+/// rule (`takesPlannedMarkerCount` + `declared < k`) — named in both places'
+/// comments so the two never drift.
+pub fn in_marker_question(kind: MarkerKind, count: u32, n_file_mains: usize) -> bool {
+    let declared = match kind {
+        MarkerKind::Single => 1usize,
+        MarkerKind::Multi => count as usize,
+        MarkerKind::Any | MarkerKind::Panel => return false,
+    };
+    declared < n_file_mains
+}
+
 /// The ONE plan rule over a wire [`PlanBlock`], shared by the eligibility and
 /// preview engines: what a no-list method receives under the plan, or why the
 /// plan refuses it. `mains` are the file's main marker names (the bundle's
@@ -363,14 +401,20 @@ pub fn plan_markers(
     block: &PlanBlock,
 ) -> Result<Vec<String>, PlanRefusal> {
     match block.choice() {
-        SingleMarkerChoice::LeaveOut => Err(PlanRefusal::LeftOut),
+        // `LeaveOut` refuses ONLY the methods the question names (see
+        // [`in_marker_question`]); every other no-list method (exactly k, or
+        // `any`) is planned exactly as under `Ranked` — the shared slice rule
+        // already treats `LeaveOut` and `Ranked` identically.
+        SingleMarkerChoice::LeaveOut if in_marker_question(kind, count, mains.len()) => {
+            Err(PlanRefusal::LeftOut)
+        }
         SingleMarkerChoice::Chosen { marker } => {
             if !mains.iter().any(|m| m == &marker) {
                 return Err(PlanRefusal::ChosenMarkerNotInFile { marker });
             }
             Ok(markers_slice(kind, count, &block.choice(), block.top_or_empty(), block.offered_or_empty()))
         }
-        SingleMarkerChoice::Ranked => {
+        SingleMarkerChoice::Ranked | SingleMarkerChoice::LeaveOut => {
             if let Some(error) = &block.error {
                 return Err(PlanRefusal::RankingUnavailable {
                     code: error.code.clone(),
@@ -394,6 +438,12 @@ fn main_markers(bundle: &CanonicalBundle) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// The file's main-marker count (companions excluded, deduplicated) — the
+/// `n_file_mains` of [`in_marker_question`], computed here once per file.
+pub fn main_marker_count(bundle: &CanonicalBundle) -> usize {
+    main_markers(bundle).len()
 }
 
 /// The run endpoint's survival rows of the canonical patients (data.py
@@ -1176,10 +1226,39 @@ mod tests {
             Err(PlanRefusal::ChosenMarkerNotInFile { marker: "NOPE".to_string() })
         );
 
-        // LeaveOut refuses every no-list method.
+        // LeaveOut refuses ONLY the methods the question names (a single
+        // method on a 3-marker file is one).
         assert_eq!(
-            plan_markers(MarkerKind::Any, 0, &mains, &left),
+            plan_markers(MarkerKind::Single, 1, &mains, &left),
             Err(PlanRefusal::LeftOut)
+        );
+        // LeaveOut with a ranked-marked block: an exactly-k method and an any
+        // method are planned exactly like Ranked (the shared slice rule — the
+        // same two arms).
+        let mut left_ranked = left.clone();
+        left_ranked.top = Some(vec!["LDH".to_string(), "CEA".to_string(), "CA199".to_string()]);
+        left_ranked.offered = Some(vec!["LDH".to_string(), "CEA".to_string(), "CA199".to_string()]);
+        assert_eq!(
+            plan_markers(MarkerKind::Multi, 3, &mains, &left_ranked).unwrap(),
+            vec!["LDH", "CEA", "CA199"]
+        );
+        assert_eq!(
+            plan_markers(MarkerKind::Any, 0, &mains, &left_ranked).unwrap(),
+            vec!["LDH", "CEA", "CA199"]
+        );
+        // A ranking error plans those non-question methods like Ranked too
+        // (the refusal is the ranking reason, never LeftOut).
+        let mut left_error = left.clone();
+        left_error.error = Some(PlanError {
+            code: "MARKER_RANKING_TOO_FEW".to_string(),
+            message: "Fewer than 10 patients ...".to_string(),
+        });
+        assert_eq!(
+            plan_markers(MarkerKind::Any, 0, &mains, &left_error),
+            Err(PlanRefusal::RankingUnavailable {
+                code: "MARKER_RANKING_TOO_FEW".to_string(),
+                message: "Fewer than 10 patients ...".to_string()
+            })
         );
 
         // A ranking error refuses a Ranked method; a Chosen single method
@@ -1200,6 +1279,30 @@ mod tests {
             plan_markers(MarkerKind::Single, 1, &mains, &chosen_with_error).unwrap(),
             vec!["LDH"]
         );
+    }
+
+    /// The question's membership rule (shared with the UI's
+    /// `singleMarkerFacts` — the one definition, named in both files):
+    /// no-list single/multi with the declared count BELOW the file's
+    /// main-marker count; exactly-k and any are never in the question.
+    #[test]
+    fn in_marker_question_names_only_fewer_than_the_file() {
+        // single: on a 1-marker file it fits without a choice (not in the
+        // question); on 3 markers it is in it.
+        assert!(!in_marker_question(MarkerKind::Single, 1, 1));
+        assert!(in_marker_question(MarkerKind::Single, 1, 3));
+        // multi 2 on 3 markers: in the question; multi 3 on 3 (exactly k):
+        // not; multi 3 on 4: in it.
+        assert!(in_marker_question(MarkerKind::Multi, 2, 3));
+        assert!(!in_marker_question(MarkerKind::Multi, 3, 3));
+        assert!(in_marker_question(MarkerKind::Multi, 3, 4));
+        // any is never in the question (it takes whatever is ranked); panel
+        // keeps today's rule (never in scope).
+        assert!(!in_marker_question(MarkerKind::Any, 0, 3));
+        assert!(!in_marker_question(MarkerKind::Panel, 2, 3));
+        // A method that needs MORE than the file has is not in the question
+        // either (it is the step-3 count refusal, never a choice).
+        assert!(!in_marker_question(MarkerKind::Multi, 5, 3));
     }
 
     /// Round 1b: the ranking error's wire code drops the `BUNDLE_` prefix

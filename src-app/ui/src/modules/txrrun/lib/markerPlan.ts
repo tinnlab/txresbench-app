@@ -63,13 +63,21 @@ export interface MarkerLine {
  * marker (for `chosen`) + the route's `top`/`offered` + the `error` when
  * there is no ranking result. Absent `top`/`offered`/`error` are omitted
  * (`leave_out` and an error carry no markers; the server reads an absent
- * block field as empty).
+ * block field as empty). `source: 'step4'` rides ALWAYS — the server's
+ * mode-only rule is step 3's only (marker-choice-leave-out), so this block
+ * is evaluated through the shared slice rule even when it carries no
+ * `top`/`offered` (a ranking answer with nothing offered, or the known
+ * `leave_out`-without-a-ranking block).
  */
 export function planBlockOf(
   choice: SingleMarkerChoice,
   response: MarkerRankingResponse,
 ): PlanBlock {
-  const block: PlanBlock = choice.mode === 'chosen' ? { mode: 'chosen', marker: choice.marker } : { mode: choice.mode }
+  const block: PlanBlock = {
+    mode: choice.mode,
+    ...(choice.mode === 'chosen' ? { marker: choice.marker } : {}),
+    source: 'step4',
+  }
   if (response.top.length > 0) block.top = response.top
   if (response.offered.length > 0) block.offered = response.offered
   if (response.error !== undefined) block.error = response.error
@@ -98,8 +106,11 @@ export function eligibilityMarkerPlan(
   if (response != null && isMarkerRankingResponse(response)) return planBlockOf(choice, response)
   // A fetch failure with no answer: `leave_out` is known without the ranking;
   // `ranked`/`chosen` are not (a marker-only chosen block would flip a multi
-  // method to a one-marker slice the ranking never computed).
-  if (choice.mode === 'leave_out') return { mode: 'leave_out' }
+  // method to a one-marker slice the ranking never computed). The block is
+  // step-4's even then (`source: 'step4'` — marker-choice-leave-out: the
+  // server's mode-only rule is step 3's only, so an exactly-k / any method
+  // under LeaveOut keeps Ranked's verdicts here too).
+  if (choice.mode === 'leave_out') return { mode: 'leave_out', source: 'step4' }
   return undefined
 }
 

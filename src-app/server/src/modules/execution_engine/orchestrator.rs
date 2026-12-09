@@ -3591,6 +3591,21 @@ fn write_marker_choice(
         return Ok(());
     };
     let mut methods: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    // marker-choice-leave-out: `LeaveOut` refuses ONLY the methods the
+    // step-3 question names (a no-list single/multi taking fewer markers
+    // than the file has — `in_marker_question`); every other no-list method
+    // is planned exactly as under `Ranked`.
+    // The file's main-marker count comes from the canonical learn side ONLY
+    // (a train run always carries it — `prepare_run_with`'s expect): the
+    // old `prepared.markers` fallback counted the validator's resolved
+    // marker columns, which include `__detected`/`__lod` companions — an
+    // in-question test that must never inflate the file's count (audit fix).
+    let n_file_mains = super::marker_rank::main_marker_count(
+        prepared
+            .train
+            .as_ref()
+            .expect("a train run always carries the learn side"),
+    );
     for p in &prepared.plans {
         let Some(m) = list.method(&p.method_id) else {
             continue;
@@ -3598,12 +3613,21 @@ fn write_marker_choice(
         if !super::marker_rank::is_no_list(m.markers.kind, m.required_markers.as_ref()) {
             continue;
         }
-        // The method's markers under the plan; a left-out method gets none.
-        let markers = if plan.choice == super::marker_rank::SingleMarkerChoice::LeaveOut {
-            Vec::new()
-        } else {
-            super::marker_rank::markers_for(m.markers.kind, m.markers.count, plan)
-        };
+        // The method's markers under the plan; a question-named method gets
+        // none (left out), every other no-list method the ranked slice — the
+        // record's markers match the run engine's `method_marker_set`.
+        let markers =
+            if plan.choice == super::marker_rank::SingleMarkerChoice::LeaveOut
+                && super::marker_rank::in_marker_question(
+                    m.markers.kind,
+                    m.markers.count,
+                    n_file_mains,
+                )
+            {
+                Vec::new()
+            } else {
+                super::marker_rank::markers_for(m.markers.kind, m.markers.count, plan)
+            };
         methods.insert(p.method_id.clone(), markers);
     }
     if methods.is_empty() {
@@ -5024,35 +5048,53 @@ pub(crate) fn marker_ranking_answer(
         top,
         ranking_patients,
         error,
-        markers_by_kind: markers_by_kind_for(&list.catalogue, &plan),
+        markers_by_kind: markers_by_kind_for(
+            &list.catalogue,
+            &plan,
+            super::marker_rank::main_marker_count(&train),
+        ),
     })
 }
 
 /// [`super::types::MarkersByKind`] under the run's choice: the shared slice
 /// rule over the plan's top/offered lists per no-list kind — single → 1,
 /// any → 5, multi k → k for every k the catalogue's runnable no-list multi
-/// methods declare. `leave_out` and a ranking error give empty lists.
+/// methods declare. `leave_out` gives the EMPTY list only to the kinds the
+/// step-3 question names (a no-list single/multi taking fewer markers than
+/// the file has — `in_marker_question`); the exactly-k / any kinds keep the
+/// ranked slice, exactly as the run plans them. A ranking error gives empty
+/// lists.
 fn markers_by_kind_for(
     cat: &crate::modules::method_catalogue::types::Catalogue,
     plan: &super::marker_rank::MarkerPlan,
+    n_file_mains: usize,
 ) -> super::types::MarkersByKind {
     let (top, offered): (&[String], &[String]) = match &plan.result {
         Ok(r) => (&r.top, &r.offered),
         Err(_) => (&[], &[]),
     };
-    let empty: &[String] = &[];
-    let (top, offered) = match &plan.choice {
-        super::marker_rank::SingleMarkerChoice::LeaveOut => (empty, empty),
-        _ => (top, offered),
+    let in_question = |kind: crate::modules::method_catalogue::types::MarkerKind, count: u32| {
+        super::marker_rank::in_marker_question(kind, count, n_file_mains)
+    };
+    let leave_out_refuses = |kind: crate::modules::method_catalogue::types::MarkerKind, count: u32| {
+        plan.choice == super::marker_rank::SingleMarkerChoice::LeaveOut
+            && in_question(kind, count)
     };
     let choice = &plan.choice;
-    let single = super::marker_rank::markers_slice(
+    let single = if leave_out_refuses(
         crate::modules::method_catalogue::types::MarkerKind::Single,
         1,
-        choice,
-        top,
-        offered,
-    );
+    ) {
+        Vec::new()
+    } else {
+        super::marker_rank::markers_slice(
+            crate::modules::method_catalogue::types::MarkerKind::Single,
+            1,
+            choice,
+            top,
+            offered,
+        )
+    };
     let any = super::marker_rank::markers_slice(
         crate::modules::method_catalogue::types::MarkerKind::Any,
         0,
@@ -5073,13 +5115,17 @@ fn markers_by_kind_for(
     for k in ks {
         multi.insert(
             k,
-            super::marker_rank::markers_slice(
-                crate::modules::method_catalogue::types::MarkerKind::Multi,
-                k,
-                choice,
-                top,
-                offered,
-            ),
+            if leave_out_refuses(crate::modules::method_catalogue::types::MarkerKind::Multi, k) {
+                Vec::new()
+            } else {
+                super::marker_rank::markers_slice(
+                    crate::modules::method_catalogue::types::MarkerKind::Multi,
+                    k,
+                    choice,
+                    top,
+                    offered,
+                )
+            },
         );
     }
     super::types::MarkersByKind {
@@ -14905,6 +14951,31 @@ mod tests {
         }
     }
 
+    /// A minimal canonical learn side whose value rows carry the fixture's
+    /// three main markers (LDH, CEA, CA199 — `main_marker_count` reads the
+    /// value rows' features, so this is the train side the marker-choice
+    /// record tests hand to `write_marker_choice`).
+    fn three_marker_train() -> std::sync::Arc<crate::modules::file_validator::types::CanonicalBundle> {
+        use crate::modules::file_validator::types::{CanonicalBundle, CanonicalValue};
+        let values: Vec<CanonicalValue> = ["LDH", "CEA", "CA199"]
+            .iter()
+            .flat_map(|marker| {
+                ["p1", "p2"].iter().map(move |id| CanonicalValue {
+                    patient_id: id.to_string(),
+                    day: 0.0,
+                    feature: marker.to_string(),
+                    value: Some(1.0),
+                    unit: None,
+                })
+            })
+            .collect();
+        std::sync::Arc::new(CanonicalBundle {
+            patients: Vec::new(),
+            values,
+            features: Vec::new(),
+        })
+    }
+
     #[test]
     fn marker_choice_json_writes_the_run_facts_beside_the_run_input() {
         let _g = rootfs::scoped_data_root(test_data_dir("marker-choice-record"));
@@ -14942,7 +15013,7 @@ mod tests {
         ];
         let prepared = PreparedRun {
             mode: TxrRunMode::Train,
-            train: None,
+            train: Some(three_marker_train()),
             predict: None,
             predict_patients: None,
             predict_patient_count: None,
@@ -15026,26 +15097,80 @@ mod tests {
             serde_json::json!({"cox-baseline-delta": []})
         );
 
-        // LeaveOut: no markers for the no-list method.
+        // LeaveOut (marker-choice-leave-out): the question refusals — the
+        // no-list single method gets NO markers; the no-list any method is
+        // NOT in the question and keeps the ranked slice, exactly as the run
+        // engine plans it. The fixed-list method stays absent.
         let dir4 = run_dir_root().join("marker-choice-record-left-out");
         std::fs::create_dir_all(dir4.join("input")).unwrap();
+        let prepared_with_single = PreparedRun {
+            mode: TxrRunMode::Train,
+            train: Some(three_marker_train()),
+            predict: None,
+            predict_patients: None,
+            predict_patient_count: None,
+            plans: vec![
+                MethodPlan {
+                    method_id: "cox-baseline-delta".to_string(),
+                    label: "cox-baseline-delta".to_string(),
+                    version: "1.0.1".to_string(),
+                    group: "static-risk".to_string(),
+                    min_draws: 2,
+                    env: None,
+                    target: RunTarget::TrainMethod,
+                    cannot_run: true,
+                    reason: None,
+                },
+                MethodPlan {
+                    method_id: "landmark-cox-current".to_string(),
+                    label: "landmark-cox-current".to_string(),
+                    version: "1.0.0".to_string(),
+                    group: "static-risk".to_string(),
+                    min_draws: 1,
+                    env: None,
+                    target: RunTarget::TrainMethod,
+                    cannot_run: true,
+                    reason: None,
+                },
+                MethodPlan {
+                    method_id: "asm-best-change-rule".to_string(),
+                    label: "asm-best-change-rule".to_string(),
+                    version: "1.0.0".to_string(),
+                    group: "static-risk".to_string(),
+                    min_draws: 2,
+                    env: None,
+                    target: RunTarget::TrainMethod,
+                    cannot_run: true,
+                    reason: None,
+                },
+            ],
+            markers: 3,
+            marker_plan: None,
+        };
         let plan4 = marker_plan_fixture(
             crate::modules::execution_engine::marker_rank::SingleMarkerChoice::LeaveOut,
             None,
         );
-        write_marker_choice(&dir4, &req, &list, &prepared, Some(&plan4)).expect("write");
+        write_marker_choice(&dir4, &req, &list, &prepared_with_single, Some(&plan4)).expect("write");
         let record4: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir4.join("input").join("marker_choice.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(record4["rule"], "leave_out");
-        assert_eq!(record4["methods"], serde_json::json!({"cox-baseline-delta": []}));
+        assert_eq!(
+            record4["methods"],
+            serde_json::json!({
+                "cox-baseline-delta": ["LDH", "CEA", "CA199"],
+                "landmark-cox-current": []
+            })
+        );
 
         // A run with NO no-list method writes no record.
         let dir5 = run_dir_root().join("marker-choice-record-none");
         std::fs::create_dir_all(dir5.join("input")).unwrap();
         let prepared_fixed = PreparedRun {
             mode: TxrRunMode::Train,
+            train: Some(three_marker_train()),
             plans: vec![MethodPlan {
                 method_id: "asm-best-change-rule".to_string(),
                 label: "asm-best-change-rule".to_string(),
@@ -15057,7 +15182,6 @@ mod tests {
                 cannot_run: true,
                 reason: None,
             }],
-            train: None,
             predict: None,
             predict_patients: None,
             predict_patient_count: None,
@@ -15265,6 +15389,19 @@ mod tests {
                 .chain(answer.top.iter().filter(|m| **m != answer.top[2]).cloned())
                 .collect::<Vec<_>>()
         );
+
+        // marker-choice-leave-out: leave_out gives the EMPTY list only to the
+        // kinds the question names (a no-list single/multi taking FEWER
+        // markers than the file has — single and multi-2 on this 3-marker
+        // file); an exactly-k multi and any keep the ranked slice, exactly as
+        // the run plans them.
+        let mut left = ranking_request(crate::modules::execution_engine::types::TxrEndpoint::Pfs);
+        left.single_marker = Some(crate::modules::execution_engine::marker_rank::SingleMarkerChoice::LeaveOut);
+        let answer3 = marker_ranking_answer(&left).expect("answer");
+        assert_eq!(answer3.markers_by_kind.single, Vec::<String>::new());
+        assert_eq!(answer3.markers_by_kind.any, answer.top);
+        assert_eq!(answer3.markers_by_kind.multi.get(&2), Some(&Vec::<String>::new()));
+        assert_eq!(answer3.markers_by_kind.multi.get(&3), Some(&answer.top[..].to_vec()));
     }
 
     #[test]
@@ -15377,6 +15514,26 @@ mod tests {
             Some(ReasonCode::MarkersLeftOut.as_str()),
             "{:?}",
             prepared.plans[0].reason
+        );
+
+        // marker-choice-leave-out: LeaveOut refuses ONLY the methods the
+        // question names. An any method on the same 3-marker file is NOT in
+        // the question and is planned exactly like Ranked — the run still
+        // queues it (a run with leave_out keeps the exact-k / any methods).
+        let prepared = prepare_run(
+            &base_input,
+            &left_config,
+            TxrRunMode::Train,
+            &["cox-baseline-delta".to_string()],
+            &[],
+        )
+        .expect("classifies");
+        assert!(!prepared.plans[0].cannot_run, "{:?}", prepared.plans[0].reason);
+        let left_plan = prepared.marker_plan.as_ref().expect("the plan");
+        assert_eq!(
+            crate::modules::execution_engine::marker_rank::markers_for(MarkerKind::Any, 0, left_plan),
+            crate::modules::execution_engine::marker_rank::markers_for(MarkerKind::Any, 0, plan),
+            "any gets the ranked slice under leave_out too"
         );
 
         // A ranking error (4 patients with draws < 10): cannot run with the

@@ -1,8 +1,9 @@
-import { useCallback, useMemo } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useStore } from 'zustand'
 import { Button, Checkbox, message, Select, Skeleton } from '@txresbench/kit'
+import { isNoFixedList } from '@/modules/txrlist/lib/markerPlan'
 import { useDocumentTitle } from '@/modules/txrshell/lib/document-title'
 import { PageFrame } from '@/modules/txrshell/components/PageFrame'
 import { ScrollRegion } from '@/modules/txrshell/components/ScrollRegion'
@@ -30,6 +31,7 @@ import {
 } from '../lib/preview'
 import { singleMarkerFacts, singleMarkerQuestion } from '../lib/singleMarker'
 import { formatNoEnvLine } from '@/modules/txrlist/lib/format'
+import { stableInventoryKey } from '@/modules/txrlist'
 import { TxrStepBack, TxrStepLine, useStepBack } from '../components/TxrStepBack'
 import { TxrDayField } from '../components/TxrDayField'
 import { TxrDiseasePicker } from '../components/TxrDiseasePicker'
@@ -43,7 +45,7 @@ import { isExampleStudy } from '../lib/example'
 import { useAppMode } from '@/modules/demo'
 import { DEMO_STUDY_NOTE } from '@/modules/demo/copy'
 import type { OutcomeId } from '../types'
-import type { SingleMarkerChoice } from '@/api-client/types'
+import type { PlanBlock, SingleMarkerChoice } from '@/api-client/types'
 
 /**
  * Screen B — Your study (board Criteria.dc.html, ITEM-5): the six question
@@ -323,15 +325,52 @@ export function StudyPage() {
   // rides the preview request (with the step-3 marker plan) so the panel's
   // marker verdicts are the inventory path's.
   const inventory = validation?.inventory ?? null
-  const markerPlan = step3MarkerPlan(singleMarkerChoice)
-  const panel = useStudyPreview(study, groups, inventory, markerPlan)
+  // The step-3 plan rides ONLY when the group is visible (marker-choice-
+  // leave-out: a hidden group never filters — no file, one main marker or
+  // n = 0 → the preview uses the ranked default, i.e. omits the plan,
+  // whatever is saved). The panel is fetched with the previous render's
+  // decision; the effect converges because n and `visible` are the same
+  // under all three options for the same file and answers (the group never
+  // depends on its own answer).
+  const [sentMarkerPlan, setSentMarkerPlan] = useState<PlanBlock | null>(null)
+  const panel = useStudyPreview(study, groups, inventory, sentMarkerPlan)
+  // The step-3 facts' method view (the question's rule reads the no-fixed-
+  // list + kind/count facts — the same `in_marker_question` rule the server
+  // applies, named in singleMarker.ts).
+  const summaryFacts = useMemo(
+    () =>
+      methods.map(method => ({
+        id: method.id,
+        kind: method.markers.kind,
+        count: method.markers.count,
+        noFixedList: isNoFixedList(method),
+      })),
+    [methods],
+  )
   // The single-marker group's facts: file in, a fitting single/multi no-list
   // method, and more than one main marker. The learn path only (the predict
   // side trips have no methods to pick markers for).
   const smFacts = useMemo(
-    () => singleMarkerFacts(inventory, methods, panel.methods),
-    [inventory, methods, panel.methods],
+    () => singleMarkerFacts(inventory, summaryFacts, panel.methods),
+    [inventory, summaryFacts, panel.methods],
   )
+  useEffect(() => {
+    setSentMarkerPlan(smFacts.visible ? step3MarkerPlan(singleMarkerChoice) : null)
+  }, [smFacts.visible, singleMarkerChoice])
+  // marker-choice-leave-out: hand the group facts to the store (with the
+  // inventory they were computed for) so the step-4 screen knows the group's
+  // visibility on its first render — the picker's cards only arrive after
+  // the first eligibility answer, and a hidden group must never filter (nor
+  // a visible one's choice be sent as ranked until the cards land).
+  const filesKey = useMemo(
+    () => (inventory === null ? null : stableInventoryKey(inventory)),
+    [inventory],
+  )
+  useEffect(() => {
+    useTxrIntakeStore
+      .getState()
+      .setSingleMarkerGroup(filesKey === null ? null : { inventoryKey: filesKey, facts: smFacts })
+  }, [filesKey, smFacts])
   const { isDemo } = useAppMode()
   // R2-G1: the tab/title byte is the page's own h1.
   useDocumentTitle('Tell us about your study')

@@ -764,7 +764,10 @@ pub fn method_marker_set(
 /// ranking — `single` → the top 1, `multi` k → the top k, `any` →
 /// the top 5 — or from the person's choice (the chosen marker leads, then the
 /// offered ranking without it); no ranking result → the run's `BUNDLE_MARKER_*`
-/// refusal; `LeaveOut` → `BUNDLE_MARKERS_LEFT_OUT`. With `None` (reuse /
+/// refusal; `LeaveOut` → `BUNDLE_MARKERS_LEFT_OUT` for the methods the
+/// step-3 question names (no-list single/multi taking fewer markers than the
+/// file has — `in_marker_question`); every other no-list method is planned
+/// exactly as under `Ranked`. With `None` (reuse /
 /// predict paths, other callers, tests) the behaviour is exactly
 /// [`method_marker_set`]'s today.
 pub fn method_marker_set_with_plan(
@@ -795,8 +798,23 @@ pub fn method_marker_set_with_plan(
                     }
                 }
                 match plan.choice {
+                    // `LeaveOut` refuses ONLY the methods the question names
+                    // (a no-list single/multi taking FEWER markers than the
+                    // file has — `in_marker_question`, the shared rule in
+                    // marker_rank.rs); every other no-list method (exactly k,
+                    // or any) is planned exactly as under `Ranked`.
                     marker_rank::SingleMarkerChoice::LeaveOut => {
-                        return Err(BundleError::MarkersLeftOut);
+                        if marker_rank::in_marker_question(
+                            declared.kind,
+                            declared.count,
+                            file_mains.len(),
+                        ) {
+                            return Err(BundleError::MarkersLeftOut);
+                        }
+                        match &plan.result {
+                            Err(e) => return Err(ranking_bundle_error(e, plan.decision_day)),
+                            Ok(_) => marker_rank::markers_for(declared.kind, declared.count, plan),
+                        }
                     }
                     // Ranked needs the ranking; Chosen needs none for a single
                     // method (the chosen marker alone).
@@ -2824,12 +2842,28 @@ mod tests {
             Err(BundleError::MarkerRankingNoOutcome { endpoint: TxrEndpoint::Pfs })
         );
 
-        // LeaveOut refuses the no-list methods, never the fixed-list ones.
+        // LeaveOut refuses ONLY the no-list single/multi methods that take
+        // FEWER markers than the file has (the ones the question names); the
+        // exactly-k and any methods are planned exactly like Ranked, so a
+        // run with leave_out still runs them, and a fixed-list method is
+        // never refused.
         let mut left_out = ranked_plan();
         left_out.choice = SingleMarkerChoice::LeaveOut;
         assert_eq!(
-            method_marker_set_with_plan(&b, &declared(MarkerKind::Any, 0), None, Some(&left_out)),
+            method_marker_set_with_plan(&b, &declared(MarkerKind::Single, 1), None, Some(&left_out)),
             Err(BundleError::MarkersLeftOut)
+        );
+        assert_eq!(
+            method_marker_set_with_plan(&b, &declared(MarkerKind::Multi, 3), None, Some(&left_out))
+                .expect("multi 3 of 3 runs under leave_out"),
+            method_marker_set_with_plan(&b, &declared(MarkerKind::Multi, 3), None, Some(&plan))
+                .expect("multi 3 of 3 planned like ranked")
+        );
+        assert_eq!(
+            method_marker_set_with_plan(&b, &declared(MarkerKind::Any, 0), None, Some(&left_out))
+                .expect("any runs under leave_out"),
+            method_marker_set_with_plan(&b, &declared(MarkerKind::Any, 0), None, Some(&plan))
+                .expect("any planned like ranked")
         );
         assert_eq!(
             method_marker_set_with_plan(

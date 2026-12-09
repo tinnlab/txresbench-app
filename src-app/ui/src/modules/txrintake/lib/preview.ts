@@ -144,15 +144,21 @@ export function buildStudyPreviewRequest(
  * (a multi k=2 method on a two-marker file would flip from fitting to
  * count-refused); without the block the panel keeps today's exact verdicts
  * while step 4's ranking (the authority) fills the order in.
+ *
+ * marker-choice-leave-out: the block is EXPLICITLY `source: 'step3'` — the
+ * server's mode-only rule (a `LeaveOut` block with no ranking facts refuses
+ * the question's methods and keeps the no-plan verdicts for exactly-k / any
+ * methods) is step 3's only; a step-4 block that happens to carry no
+ * `top`/`offered` must never be read by it (see `markerPlan.ts`).
  */
 export function step3MarkerPlan(choice: SingleMarkerChoice): PlanBlock | null {
   switch (choice.mode) {
     case 'ranked':
       return null
     case 'chosen':
-      return { mode: 'chosen', marker: choice.marker }
+      return { mode: 'chosen', marker: choice.marker, source: 'step3' }
     case 'leave_out':
-      return { mode: 'leave_out' }
+      return { mode: 'leave_out', source: 'step3' }
   }
 }
 
@@ -227,6 +233,10 @@ export function fitCounts(response: EligibilityResponse): FitCounts {
 function isMachineReason(code: string): boolean {
   return code === 'ENV_IMAGE_MISSING' || code === 'RUNNER_UNAVAILABLE'
 }
+
+/** [`isMachineReason`] exported — the single-marker facts (step 3) apply the
+ *  same machine/answer split the panel does (single-marker-choice round 2). */
+export { isMachineReason }
 
 /** Whether a method's causes include a machine reason (the runtime stage's
  *  `cantRun` reclassification — the reason is pushed FIRST by

@@ -890,4 +890,55 @@ describe('step2-filters — the persisted answer migration and the vocabulary re
     TxrIntake.reconcileStudyWithVocabulary(vocab)
     expect(state().study).toEqual(before)
   })
+
+  it('marker-choice-leave-out: a saved chosen marker the new file does not have resets to ranked when the check comes back', () => {
+    TxrIntake.setSingleMarkerChoice({ mode: 'chosen', marker: 'ldh' })
+    const withoutLdh = validationOf({
+      inventory: {
+        ...validationOf().inventory,
+        markers: [
+          {
+            ...validationOf().inventory.markers[0],
+            key: 'cea',
+            display_name: 'CEA',
+          },
+        ],
+      },
+    })
+    TxrIntake.applyValidation(withoutLdh, TxrIntake.currentValidationKey())
+    expect(state().singleMarkerChoice).toEqual({ mode: 'ranked' })
+    // A chosen marker the file DOES have is kept (it is part of the draft,
+    // like the other answers); the other answers are untouched.
+    expect(state().validation).toBe(withoutLdh)
+    TxrIntake.setSingleMarkerChoice({ mode: 'chosen', marker: 'ldh' })
+    TxrIntake.applyValidation(validationOf(), TxrIntake.currentValidationKey())
+    expect(state().singleMarkerChoice).toEqual({ mode: 'chosen', marker: 'ldh' })
+    // A companion name is never a main marker: it is reset too.
+    TxrIntake.setSingleMarkerChoice({ mode: 'chosen', marker: 'ldh__detected' })
+    TxrIntake.applyValidation(validationOf(), TxrIntake.currentValidationKey())
+    expect(state().singleMarkerChoice).toEqual({ mode: 'ranked' })
+    // leave_out is not a marker choice: it is never touched.
+    TxrIntake.setSingleMarkerChoice({ mode: 'leave_out' })
+    TxrIntake.applyValidation(validationOf(), TxrIntake.currentValidationKey())
+    expect(state().singleMarkerChoice).toEqual({ mode: 'leave_out' })
+  })
+
+  it('marker-choice-leave-out: the PREDICT file check never resets a saved chosen marker (only the training file\'s check does)', () => {
+    // The learn path's answer: a chosen marker valid for the training file.
+    TxrIntake.setSingleMarkerChoice({ mode: 'chosen', marker: 'ldh' })
+    // The predict-side file check (mode 'predict', the N screen's one file)
+    // comes back WITHOUT the marker: the choice names the TRAINING file's
+    // step-3 answer — a predict file lacking it must not reset the draft
+    // (the user goes back to the learn path and finds the answer lost).
+    TxrIntake.setIntent('predict')
+    const withoutLdh = validationOf({
+      inventory: { ...validationOf().inventory, markers: [] },
+    })
+    TxrIntake.applyValidation(withoutLdh, TxrIntake.currentValidationKey())
+    expect(state().singleMarkerChoice).toEqual({ mode: 'chosen', marker: 'ldh' })
+    // The training file's check is the one that resets it (mode 'study').
+    TxrIntake.setIntent('train')
+    TxrIntake.applyValidation(withoutLdh, TxrIntake.currentValidationKey())
+    expect(state().singleMarkerChoice).toEqual({ mode: 'ranked' })
+  })
 })

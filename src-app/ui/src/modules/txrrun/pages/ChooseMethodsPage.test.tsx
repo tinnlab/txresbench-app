@@ -56,6 +56,7 @@ import {
   useStepTrailStore,
   useTxrIntakeStore,
 } from '@/modules/txrintake'
+import { stableInventoryKey } from '@/modules/txrlist'
 import { __resetFetchCacheForTests } from '@/modules/txrintake/data/fetchCache'
 import { RESEARCH_NOTICE } from '../lib/format'
 import { METHOD_LIST_CHANGED_NOTICE, RUN_METHODS_GONE_LINE } from '../lib/runErrors'
@@ -2879,6 +2880,37 @@ describe('ChooseMethodsPage single-marker-choice round 2', () => {
     api.markerRanking.mockResolvedValue(rankingAnswer())
   })
 
+  /** A no-list single method of the two-marker fixture (marker-choice-leave-out:
+   *  the group is VISIBLE when it is in the catalogue — a single no-list
+   *  method takes FEWER markers than the file has). */
+  function visibleCatalogue() {
+    const single: MethodSummary = {
+      ...catalogue()[0],
+      id: 'm-single',
+      title: 'One-marker response rule',
+      markers: { count: 1, kind: 'single' },
+    }
+    const singleVerdict = {
+      id: 'm-single',
+      status: 'can_run',
+      estimated_seconds: 60,
+      estimate_quality: 'measured',
+      coverage: { eligible: 18, total: 18, fraction: 1 },
+      min_draws: { required: 1, met: 18, unmet_patients: 0 },
+      missing_markers: [],
+      missing_groups: [],
+      reasons: [],
+    }
+    api.listMethods.mockResolvedValue({
+      methods: [...catalogue(), single],
+      total: catalogue().length + 1,
+    })
+    api.eligibility.mockResolvedValue({
+      ...eligibility(),
+      methods: [...eligibility().methods, singleVerdict],
+    })
+  }
+
   /** The study step (B) stand-in: `flow.back` from the methods step goes here. */
   function StudyStandIn() {
     const navigate = useNavigate()
@@ -2925,12 +2957,20 @@ describe('ChooseMethodsPage single-marker-choice round 2', () => {
     expect(api.markerRanking.mock.calls[0][0].single_marker).toBeUndefined()
     // The eligibility request now copies the answer as its marker_plan.
     const plan = api.eligibility.mock.calls.at(-1)![0].inventory.marker_plan
-    expect(plan).toEqual({ mode: 'ranked', top: ['ldh', 'ctdna_mm'], offered: ['ldh', 'ctdna_mm'] })
+    expect(plan).toEqual({
+      mode: 'ranked',
+      top: ['ldh', 'ctdna_mm'],
+      offered: ['ldh', 'ctdna_mm'],
+      source: 'step4',
+    })
   })
 
   it('re-calls when the endpoint, decision day or the choice changes (debounced)', async () => {
+    visibleCatalogue()
     seedStore({ validation: rankingValidation() })
     renderPage()
+    await settle(300)
+    await settle(0)
     await settle(300)
     await settle(0)
     expect(api.markerRanking).toHaveBeenCalledTimes(1)
@@ -2974,6 +3014,8 @@ describe('ChooseMethodsPage single-marker-choice round 2', () => {
     useStepTrailStore.setState({ trail: ['/', '/files', '/study'], current: null, leaving: false })
     seedStore({ validation: rankingValidation() })
     renderRankingFlow()
+    await settle(300)
+    await settle(0)
     await settle(300)
     await settle(0)
     const line = screen.getByTestId('txr-run-single-marker-line')
@@ -3020,6 +3062,8 @@ describe('ChooseMethodsPage single-marker-choice round 2', () => {
     renderPage()
     await settle(300)
     await settle(0)
+    await settle(300)
+    await settle(0)
     const line = screen.getByTestId('txr-run-single-marker-line')
     expect(line.textContent).toBe(
       'Fewer than 10 patients have a draw before and during treatment and a known outcome by day 84, so the markers cannot be ranked.',
@@ -3033,6 +3077,7 @@ describe('ChooseMethodsPage single-marker-choice round 2', () => {
         message:
           'Fewer than 10 patients have a draw before and during treatment and a known outcome by day 84, so the markers cannot be ranked.',
       },
+      source: 'step4',
     })
   })
 
@@ -3051,6 +3096,10 @@ describe('ChooseMethodsPage single-marker-choice round 2', () => {
     renderPage()
     await settle(300)
     await settle(0)
+    // step 4 waits for the step-3 group's state before its first ranking request
+    await settle(300)
+    await settle(0)
+    expect(api.markerRanking).toHaveBeenCalled()
     // The fixture's SHOWN cards carry no-list methods, so the 413 has a
     // method the plan affects: the line shows the server's message — never
     // the old "the request body could not be read" text.
@@ -3088,6 +3137,9 @@ describe('ChooseMethodsPage single-marker-choice round 2', () => {
     renderPage()
     await settle(300)
     await settle(0)
+    // step 4 waits for the step-3 group's state before its first ranking request
+    await settle(300)
+    await settle(0)
     expect(screen.queryByTestId('txr-run-single-marker-line')).toBeNull()
   })
 
@@ -3106,21 +3158,32 @@ describe('ChooseMethodsPage single-marker-choice round 2', () => {
     renderPage()
     await settle(300)
     await settle(0)
+    await settle(300)
+    await settle(0)
     expect(screen.queryByTestId('txr-run-single-marker-line')).toBeNull()
     // The plan still rides the request (the server applies it to the
     // no-list methods of the whole list) — only the LINE is about the shown
     // cards, and with none no-list it stays away.
     const plan = api.eligibility.mock.calls.at(-1)![0].inventory.marker_plan
-    expect(plan).toEqual({ mode: 'ranked', top: ['ldh', 'ctdna_mm'], offered: ['ldh', 'ctdna_mm'] })
+    expect(plan).toEqual({
+      mode: 'ranked',
+      top: ['ldh', 'ctdna_mm'],
+      offered: ['ldh', 'ctdna_mm'],
+      source: 'step4',
+    })
   })
 
   it('the run request carries the step-3 choice (chosen) as the config single_marker', async () => {
+    visibleCatalogue()
     seedStore({ validation: rankingValidation() })
     act(() => {
       useTxrIntakeStore.getState().setSingleMarkerChoice({ mode: 'chosen', marker: 'ctdna_mm' })
     })
     renderPage()
     await settle(300)
+    await settle(0)
+    await settle(300)
+    await settle(0)
     await chooseOnly('direct-on')
     await act(async () => {
       fireEvent.click(screen.getByTestId('txr-run-bar-run'))
@@ -3133,5 +3196,241 @@ describe('ChooseMethodsPage single-marker-choice round 2', () => {
       mode: 'chosen',
       marker: 'ctdna_mm',
     })
+  })
+
+  it('marker-choice-leave-out: a hidden group never filters — the step-4 eligibility and the run request use the ranked default', async () => {
+    // The shipped fixture catalogue has only no-list `any` methods (and the
+    // `direct-on` fixed-panel list does not change that): no single/multi
+    // method takes FEWER markers than the file's two → the group is not
+    // visible, whatever is saved.
+    const saved = { mode: 'leave_out' as const }
+    seedStore({ validation: rankingValidation() })
+    act(() => {
+      useTxrIntakeStore.getState().setSingleMarkerChoice(saved)
+    })
+    renderPage()
+    await settle(300)
+    await settle(0)
+    await settle(300)
+    await settle(0)
+    // The ranking request: ranked (no single_marker).
+    expect(api.markerRanking.mock.calls.at(-1)![0].single_marker).toBeUndefined()
+    // The eligibility plan: the ranked default's plan (never the saved
+    // leave_out — a hidden group's choice never filters).
+    const plan = api.eligibility.mock.calls.at(-1)![0].inventory.marker_plan
+    expect(plan).toEqual({
+      mode: 'ranked',
+      top: ['ldh', 'ctdna_mm'],
+      offered: ['ldh', 'ctdna_mm'],
+      source: 'step4',
+    })
+    // The run request: the ranked default, never the saved leave_out.
+    await chooseOnly('direct-on')
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('txr-run-bar-run'))
+      await Promise.resolve()
+    })
+    await settle(0)
+    await settle(0)
+    expect(api.createRun).toHaveBeenCalledTimes(1)
+    expect(api.createRun.mock.calls[0][0].config.single_marker).toEqual({ mode: 'ranked' })
+    // The line reads the ranked sentence, not "are left out".
+    expect(screen.getByTestId('txr-run-single-marker-line').textContent).toContain(
+      'Methods that pick markers from your file use the top 5: ldh and ctdna_mm',
+    )
+  })
+
+  // ── marker-choice-leave-out audit: the FULL reasons + first-render
+  //    visibility (the mclo-2 items 1 and 2) ─────────────────────────────────
+
+  /** A no-list single verdict with the given reasons (the `m-single` card's
+   *  only verdict — the reason lines are built from the full set). */
+  function singleVerdict(
+    reasons: Array<{ code: string; params?: unknown }>,
+  ): { id: string; status: 'cannot_run'; estimated_seconds: number; estimate_quality: 'measured'; coverage: { eligible: 0; total: 18; fraction: 0 }; min_draws: { required: 4; met: 0; unmet_patients: 18 }; missing_markers: never[]; missing_groups: never[]; reasons: Array<{ code: string; params?: unknown }> } {
+    return {
+      id: 'm-single',
+      status: 'cannot_run',
+      estimated_seconds: 60,
+      estimate_quality: 'measured',
+      coverage: { eligible: 0, total: 18, fraction: 0 },
+      min_draws: { required: 4, met: 0, unmet_patients: 18 },
+      missing_markers: [],
+      missing_groups: [],
+      reasons,
+    }
+  }
+
+  /** The single no-list method on the two-marker file (the only in-question
+   *  candidate); its verdict is the given one. */
+  function singleMethodWithVerdict(
+    reasons: Array<{ code: string; params?: unknown }>,
+  ): void {
+    const single: MethodSummary = {
+      ...catalogue()[0],
+      id: 'm-single',
+      title: 'One-marker response rule',
+      markers: { count: 1, kind: 'single' },
+    }
+    api.listMethods.mockResolvedValue({
+      methods: [...catalogue(), single],
+      total: catalogue().length + 1,
+    })
+    api.eligibility.mockResolvedValue({
+      ...eligibility(),
+      methods: [...eligibility().methods, singleVerdict(reasons)],
+    })
+  }
+
+  it('item 1: the step-4 group facts read the FULL reasons — a group-own reason first with a REAL cause second is not in the question', async () => {
+    // The saved leave_out plan would give this method MARKERS_LEFT_OUT (the
+    // first reason), but the verdict ALSO carries a real data cause (too few
+    // draws): the method does not fit the answers, so the group is NOT
+    // visible — the saved choice must not filter. (The old `reasonCode`
+    // reading saw only MARKERS_LEFT_OUT and counted it.)
+    singleMethodWithVerdict([
+      { code: 'MARKERS_LEFT_OUT' },
+      { code: 'MIN_DRAWS_UNMET', params: { required: 4, met: 0, unmet_patients: 18 } },
+    ])
+    seedStore({ validation: rankingValidation() })
+    act(() => {
+      useTxrIntakeStore.getState().setSingleMarkerChoice({ mode: 'leave_out' })
+    })
+    renderPage()
+    await settle(300)
+    await settle(0)
+    await settle(300)
+    await settle(0)
+    // Hidden group: the ranking request is the ranked default's (no
+    // single_marker), and the eligibility plan is the ranked plan.
+    expect(api.markerRanking.mock.calls.at(-1)![0].single_marker).toBeUndefined()
+    expect(api.eligibility.mock.calls.at(-1)![0].inventory.marker_plan).toEqual({
+      mode: 'ranked',
+      top: ['ldh', 'ctdna_mm'],
+      offered: ['ldh', 'ctdna_mm'],
+      source: 'step4',
+    })
+    // The run request: the ranked default.
+    await chooseOnly('direct-on')
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('txr-run-bar-run'))
+      await Promise.resolve()
+    })
+    await settle(0)
+    await settle(0)
+    expect(api.createRun.mock.calls[0][0].config.single_marker).toEqual({ mode: 'ranked' })
+  })
+
+  it('item 1: an ENV_IMAGE_MISSING reason first with a REAL cause second is not in the question either', async () => {
+    // The runtime-env stage pushes the machine fact first; the file's data
+    // reason beside it is the answer's — the full-set reading sees it.
+    singleMethodWithVerdict([
+      { code: 'ENV_IMAGE_MISSING' },
+      { code: 'MIN_DRAWS_UNMET', params: { required: 4, met: 0, unmet_patients: 18 } },
+    ])
+    seedStore({ validation: rankingValidation() })
+    act(() => {
+      useTxrIntakeStore.getState().setSingleMarkerChoice({ mode: 'leave_out' })
+    })
+    renderPage()
+    await settle(300)
+    await settle(0)
+    await settle(300)
+    await settle(0)
+    expect(api.markerRanking.mock.calls.at(-1)![0].single_marker).toBeUndefined()
+    expect(api.eligibility.mock.calls.at(-1)![0].inventory.marker_plan).toEqual({
+      mode: 'ranked',
+      top: ['ldh', 'ctdna_mm'],
+      offered: ['ldh', 'ctdna_mm'],
+      source: 'step4',
+    })
+  })
+
+  it('item 1: a method whose ONLY reason is the group\'s own still counts (the group never depends on its own answer)', async () => {
+    singleMethodWithVerdict([{ code: 'MARKERS_LEFT_OUT' }])
+    seedStore({ validation: rankingValidation() })
+    act(() => {
+      useTxrIntakeStore.getState().setSingleMarkerChoice({ mode: 'leave_out' })
+    })
+    renderPage()
+    await settle(300)
+    await settle(0)
+    await settle(500)
+    await settle(0)
+    // Visible: the saved leave_out rides the ranking request and the plan.
+    expect(api.markerRanking.mock.calls.at(-1)![0].single_marker).toEqual({
+      mode: 'leave_out',
+    })
+    expect(api.eligibility.mock.calls.at(-1)![0].inventory.marker_plan).toEqual({
+      mode: 'leave_out',
+      top: ['ldh', 'ctdna_mm'],
+      offered: ['ldh', 'ctdna_mm'],
+      source: 'step4',
+    })
+  })
+
+  it('item 2: with the study step\'s facts the first eligibility request on mount already carries the saved leave_out plan, and there is NO duplicate', async () => {
+    visibleCatalogue()
+    seedStore({ validation: rankingValidation() })
+    act(() => {
+      useTxrIntakeStore.getState().setSingleMarkerChoice({ mode: 'leave_out' })
+      // The study step's handoff (the facts it computed for these files).
+      useTxrIntakeStore.setState({
+        singleMarkerGroup: {
+          inventoryKey: stableInventoryKey(rankingValidation().inventory),
+          facts: {
+            visible: true,
+            n: 1,
+            k: 2,
+            markers: [
+              { key: 'ctdna_mm', name: 'ctDNA', a: 12, b: 18 },
+              { key: 'ldh', name: 'LDH', a: 15, b: 18 },
+            ],
+          },
+        },
+      })
+    })
+    renderPage()
+    // Nothing is sent before the plan is known (no plan-less request).
+    await settle(0)
+    expect(api.eligibility).not.toHaveBeenCalled()
+    expect(api.markerRanking).not.toHaveBeenCalled()
+    // The ranking settles → the FIRST eligibility request carries the plan.
+    await settle(300)
+    await settle(0)
+    await settle(300)
+    await settle(0)
+    expect(api.eligibility).toHaveBeenCalledTimes(1)
+    const first = api.eligibility.mock.calls[0][0]
+    expect(first.inventory.marker_plan).toEqual({
+      mode: 'leave_out',
+      top: ['ldh', 'ctdna_mm'],
+      offered: ['ldh', 'ctdna_mm'],
+      source: 'step4',
+    })
+    expect(api.eligibility.mock.calls[0][0].inventory.marker_plan).not.toBeUndefined()
+  })
+
+  it('item 2: without the study step\'s facts nothing is ranked and Run is not possible until the group\'s visibility is known', async () => {
+    visibleCatalogue()
+    seedStore({ validation: rankingValidation() })
+    act(() => {
+      useTxrIntakeStore.getState().setSingleMarkerChoice({ mode: 'leave_out' })
+    })
+    renderPage()
+    // On the first render the group's visibility is unknown (no handoff, no
+    // cards yet): the ranking request is held and Run is unavailable — a run
+    // then would use the ranked default instead of the saved choice.
+    expect(api.markerRanking).not.toHaveBeenCalled()
+    expect(screen.getByTestId('txr-run-bar-run').getAttribute('disabled')).not.toBeNull()
+    // The first (plan-less) eligibility answer lands → the facts are known
+    // via the cards → the ranking goes out with the saved choice and Run
+    // becomes possible.
+    await settle(300)
+    await settle(0)
+    await settle(300)
+    await settle(0)
+    expect(api.markerRanking.mock.calls.at(-1)![0].single_marker).toEqual({ mode: 'leave_out' })
+    expect(screen.getByTestId('txr-run-bar-run').getAttribute('disabled')).toBeNull()
   })
 })
